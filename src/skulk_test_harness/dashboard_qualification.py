@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import re
 import sys
@@ -25,6 +26,7 @@ from playwright.sync_api import (
     Route,
     sync_playwright,
 )
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from skulk_test_harness.client import SkulkClient
 from skulk_test_harness.echo_phrase import echo_matched, echo_phrase, echo_prompt
@@ -35,6 +37,40 @@ from skulk_test_harness.models import (
     VisionFixtureEvidence,
 )
 from skulk_test_harness.vision_fixture import VisionFixture, data_url_sha256
+
+_QUIET_NETWORK_GRACE_MS: Final = 5_000
+"""How long a navigation waits for the page's network to go quiet.
+
+The dashboard polls the model list, cluster state and downloads every one to
+two seconds. Over the SSH tunnel to a cloud pod each of those requests takes
+0.2 to 2 seconds, so they overlap and the network is never idle for the 500 ms
+that Playwright's ``networkidle`` needs; a navigation that required it timed
+out on a fully rendered page. Navigations therefore wait for ``load`` and then
+give the network a bounded chance to settle. Every step after a navigation
+still waits for the exact element it uses.
+"""
+
+
+def _settle(page: Page) -> None:
+    """Wait briefly for a quiet network, accepting a page that keeps polling."""
+
+    with contextlib.suppress(PlaywrightTimeoutError):
+        page.wait_for_load_state("networkidle", timeout=_QUIET_NETWORK_GRACE_MS)
+
+
+def _open(page: Page, url: str) -> None:
+    """Navigate to *url*, wait for ``load``, then settle the network if it can."""
+
+    page.goto(url, wait_until="load")
+    _settle(page)
+
+
+def _reload(page: Page) -> None:
+    """Reload, wait for ``load``, then settle the network if it can."""
+
+    page.reload(wait_until="load")
+    _settle(page)
+
 
 _CAPTURE_AUDIO_FETCH_SCRIPT = """
 (() => {
@@ -295,9 +331,7 @@ class DashboardQualifier:
             )
             chromium_page = chromium_context.new_page()
             try:
-                chromium_page.goto(
-                    f"{self.api_base_url}/cluster", wait_until="networkidle"
-                )
+                _open(chromium_page, f"{self.api_base_url}/cluster")
                 self._dismiss_first_run_consent(chromium_page)
                 settings_opened, settings_saved = self._qualify_settings(chromium_page)
                 topology_visible_nodes = self._qualify_topology(
@@ -335,7 +369,7 @@ class DashboardQualifier:
             webkit_context.tracing.start(screenshots=True, snapshots=True, sources=True)
             webkit_page = webkit_context.new_page()
             try:
-                webkit_page.goto(f"{self.api_base_url}/chat", wait_until="networkidle")
+                _open(webkit_page, f"{self.api_base_url}/chat")
                 webkit_loaded = True
                 self._dismiss_first_run_consent(webkit_page)
                 self._select_chat_model(webkit_page, model_id=model_id)
@@ -427,7 +461,7 @@ class DashboardQualifier:
     def _qualify_topology(self, page: Page, *, expected_node_count: int) -> int:
         """Require the cluster graph to render every expected fresh member."""
 
-        page.goto(f"{self.api_base_url}/cluster", wait_until="networkidle")
+        _open(page, f"{self.api_base_url}/cluster")
         # Each rendered node is one selectable button whose name reads its
         # memory and compute; per-node actions appear only on hover or focus,
         # so they cannot count the fleet.
@@ -451,7 +485,7 @@ class DashboardQualifier:
     ) -> tuple[bool, bool]:
         """Inject one browser-visible request failure, then prove recovery."""
 
-        page.goto(f"{self.api_base_url}/chat", wait_until="networkidle")
+        _open(page, f"{self.api_base_url}/chat")
         self._select_chat_model(page, model_id=model_id)
         message_box = self._start_new_conversation(page, model_id=model_id)
         injected = False
@@ -631,7 +665,7 @@ class DashboardQualifier:
                     page,
                     model_id=transcription_model,
                 )
-                page.goto(f"{self.api_base_url}/chat", wait_until="networkidle")
+                _open(page, f"{self.api_base_url}/chat")
                 self._select_chat_model(page, model_id=chat_model_id)
                 self._choose_dashboard_model(
                     page,
@@ -801,9 +835,7 @@ class DashboardQualifier:
                 # The model may ignore the requested sentence count, so wait for
                 # the live queue and its audio timeline to become idle before
                 # recording the replay boundary.
-                page.get_by_role(
-                    "button", name="Stop speech", exact=True
-                ).wait_for(
+                page.get_by_role("button", name="Stop speech", exact=True).wait_for(
                     state="detached", timeout=self.model_ready_timeout_s * 1000
                 )
                 replay_speak = page.get_by_role(
@@ -960,7 +992,7 @@ class DashboardQualifier:
     ) -> tuple[bool, bool, bool]:
         """Find, download, and launch one model exclusively through dashboard UI."""
 
-        page.goto(f"{self.api_base_url}/model-store", wait_until="networkidle")
+        _open(page, f"{self.api_base_url}/model-store")
         self._dismiss_first_run_consent(page)
         with SkulkClient(self.api_base_url) as client:
             registry = client.get_store_registry()
@@ -976,7 +1008,7 @@ class DashboardQualifier:
             download.click()
             page.get_by_role("button", name="Close", exact=True).click()
             self._wait_for_store_model(model_id)
-            page.reload(wait_until="networkidle")
+            _reload(page)
             launch = page.get_by_role("button", name=f"Launch {model_id}", exact=True)
         launch.wait_for(state="visible", timeout=30_000)
         launch.click()
@@ -1011,7 +1043,7 @@ class DashboardQualifier:
         transcription_observed = False
         transcript_matched = False
         try:
-            page.goto(f"{self.api_base_url}/chat", wait_until="networkidle")
+            _open(page, f"{self.api_base_url}/chat")
             self._dismiss_first_run_consent(page)
             self._select_chat_model(page, model_id=chat_model_id)
             self._choose_dashboard_model(
@@ -1098,7 +1130,7 @@ class DashboardQualifier:
         captured_chat_requests: list[dict[str, object]],
         progress: _JourneyProgress,
     ) -> DashboardJourneyOutcome:
-        page.goto(f"{self.api_base_url}/model-store", wait_until="networkidle")
+        _open(page, f"{self.api_base_url}/model-store")
         self._check_abort()
         progress.first_run_consent_prompted = self._dismiss_first_run_consent(page)
         page.get_by_role("button", name="Find Models", exact=True).click()
@@ -1111,14 +1143,14 @@ class DashboardQualifier:
         page.get_by_role("button", name="Close", exact=True).click()
         self._wait_for_store_model(model_id)
 
-        page.reload(wait_until="networkidle")
+        _reload(page)
         launch = page.get_by_role("button", name=f"Launch {model_id}", exact=True)
         launch.wait_for(state="visible", timeout=30_000)
         launch.click()
         self._wait_for_ready_instance(model_id)
         progress.launched = True
 
-        page.reload(wait_until="networkidle")
+        _reload(page)
         page.get_by_role("button", name=f"Chat with {model_id}", exact=True).click()
         page.wait_for_url("**/chat")
         selector = page.get_by_label("Select chat model", exact=True)
@@ -1260,7 +1292,7 @@ class DashboardQualifier:
     ) -> tuple[bool, bool | None]:
         """Reload the shipped dashboard and require the active thread to survive."""
 
-        page.reload(wait_until="networkidle")
+        _reload(page)
         self._check_abort()
         user_message = (
             page.get_by_label("User message", exact=True).filter(visible=True).last
@@ -1797,11 +1829,27 @@ def _fake_microphone_recording_ms(fixture_path: Path) -> int:
 
 
 _NUMBER_WORDS: Final[Mapping[str, str]] = {
-    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
-    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
-    "ten": "10", "eleven": "11", "twelve": "12", "thirteen": "13",
-    "fourteen": "14", "fifteen": "15", "sixteen": "16", "seventeen": "17",
-    "eighteen": "18", "nineteen": "19", "twenty": "20",
+    "zero": "0",
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+    "ten": "10",
+    "eleven": "11",
+    "twelve": "12",
+    "thirteen": "13",
+    "fourteen": "14",
+    "fifteen": "15",
+    "sixteen": "16",
+    "seventeen": "17",
+    "eighteen": "18",
+    "nineteen": "19",
+    "twenty": "20",
 }
 
 

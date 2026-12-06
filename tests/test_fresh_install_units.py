@@ -5679,8 +5679,11 @@ class _StubPersistencePage:
         self.reloads = 0
 
     def reload(self, *, wait_until: str) -> None:
-        assert wait_until == "networkidle"
+        assert wait_until == "load"
         self.reloads += 1
+
+    def wait_for_load_state(self, state: str, *, timeout: float) -> None:
+        assert state == "networkidle"
 
     def get_by_label(self, label: str, *, exact: bool) -> _StubPersistedMessage:
         assert exact is True

@@ -4,18 +4,22 @@ from dataclasses import dataclass
 from typing import cast
 
 import pytest
-from playwright.sync_api import Response
+from playwright.sync_api import Page, Response
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from skulk_test_harness.dashboard_qualification import (
+    _QUIET_NETWORK_GRACE_MS,
     _assert_dashboard_speech_request,
     _assert_pinned_segment_requests,
     _assert_replayed_segment_requests,
     _captured_pcm_sample_rate,
     _captured_speech_request_body,
     _is_speech_response,
+    _open,
     _pcm16_wav_bytes,
     _pcm_wav_duration_and_rms,
     _raw_pcm16_duration_and_rms,
+    _reload,
 )
 
 
@@ -151,3 +155,36 @@ def test_raw_pcm_capture_becomes_a_playable_wav() -> None:
         assert reader.getframerate() == 24_000
         assert reader.getnchannels() == 1
         assert reader.getsampwidth() == 2
+
+
+class _PollingPage:
+    """A page whose network never goes quiet, like the dashboard over a slow tunnel."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, object]] = []
+
+    def goto(self, url: str, *, wait_until: str) -> None:
+        self.calls.append(("goto", (url, wait_until)))
+
+    def reload(self, *, wait_until: str) -> None:
+        self.calls.append(("reload", wait_until))
+
+    def wait_for_load_state(self, state: str, *, timeout: float) -> None:
+        self.calls.append(("wait", (state, timeout)))
+        raise PlaywrightTimeoutError("network never idle")
+
+
+def test_navigation_accepts_a_page_that_keeps_polling() -> None:
+    """A rendered page that never goes network-idle must not fail navigation."""
+
+    page = _PollingPage()
+
+    _open(cast(Page, page), "http://127.0.0.1:1/cluster")
+    _reload(cast(Page, page))
+
+    assert page.calls == [
+        ("goto", ("http://127.0.0.1:1/cluster", "load")),
+        ("wait", ("networkidle", _QUIET_NETWORK_GRACE_MS)),
+        ("reload", "load"),
+        ("wait", ("networkidle", _QUIET_NETWORK_GRACE_MS)),
+    ]
