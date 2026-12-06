@@ -15,6 +15,7 @@ import sys
 import tarfile
 import threading
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -4035,16 +4036,14 @@ def test_runpod_is_clean_cost_bounded_and_teardown_is_confirmed(
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
             body = json.loads(request.content)
-            assert body["volumeInGb"] == 0
-            assert "networkVolumeId" not in body
-            assert body["imageName"] == "nvidia/cuda-node-neutral"
+            assert "mounts" not in body
+            assert body["image"] == "nvidia/cuda-node-neutral"
+            assert body["gpu"] == {"id": "NVIDIA L4", "count": 1}
+            assert body["ports"] == ["22/tcp"]
+            assert body["cloud"] == "SECURE"
             return httpx.Response(
                 201,
-                json={
-                    "id": "pod-1",
-                    "adjustedCostPerHr": 1.25,
-                    "networkVolume": None,
-                },
+                json={"id": "pod-1", "cost": 1.25, "mounts": {}},
             )
         if request.method == "DELETE":
             deleted.append(request.url.path)
@@ -4061,7 +4060,7 @@ def test_runpod_is_clean_cost_bounded_and_teardown_is_confirmed(
         readiness_timeout_s=0.01,
     )
     http_client = httpx.Client(
-        base_url="https://rest.runpod.io/v1",
+        base_url="https://api.runpod.io/v2",
         transport=httpx.MockTransport(handler),
     )
     client = RunPodClient(config, client=http_client)
@@ -4070,7 +4069,7 @@ def test_runpod_is_clean_cost_bounded_and_teardown_is_confirmed(
     client.terminate_and_confirm(lease.pod_id)
 
     assert lease.hourly_cost_usd == 1.25
-    assert deleted == ["/v1/pods/pod-1"]
+    assert deleted == ["/v2/pods/pod-1"]
 
 
 def test_runpod_ephemeral_target_preserves_served_engine_contract(
@@ -4126,13 +4125,13 @@ def test_runpod_rejects_over_ceiling_pod_only_after_confirmed_deletion(
         if request.method == "POST":
             return httpx.Response(
                 201,
-                json={"id": "pod-costly", "adjustedCostPerHr": 5.0},
+                json={"id": "pod-costly", "cost": 5.0},
             )
         if request.method == "DELETE":
             return httpx.Response(204)
         probes += 1
         if probes == 1:
-            return httpx.Response(200, json={"desiredStatus": "TERMINATED"})
+            return httpx.Response(200, json={"status": "RUNNING"})
         return httpx.Response(404)
 
     config = RunPodFreshInstallConfig(
@@ -4145,7 +4144,7 @@ def test_runpod_rejects_over_ceiling_pod_only_after_confirmed_deletion(
         readiness_timeout_s=0.01,
     )
     http_client = httpx.Client(
-        base_url="https://rest.runpod.io/v1",
+        base_url="https://api.runpod.io/v2",
         transport=httpx.MockTransport(handler),
     )
     client = RunPodClient(config, client=http_client)
@@ -4185,7 +4184,7 @@ def test_runpod_deletes_created_pod_when_cost_metadata_is_missing(
         readiness_timeout_s=0.01,
     )
     http_client = httpx.Client(
-        base_url="https://rest.runpod.io/v1",
+        base_url="https://api.runpod.io/v2",
         transport=httpx.MockTransport(handler),
     )
     client = RunPodClient(config, client=http_client)
@@ -4193,7 +4192,185 @@ def test_runpod_deletes_created_pod_when_cost_metadata_is_missing(
     with pytest.raises(RuntimeError, match="omitted hourly cost"):
         client.provision(qualification_id="qualification")
 
-    assert deleted == ["/v1/pods/pod-unknown-cost"]
+    assert deleted == ["/v2/pods/pod-unknown-cost"]
+
+
+def _runpod_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Callable[[httpx.Request], httpx.Response],
+    *,
+    gpu_type_ids: list[str] | None = None,
+) -> RunPodClient:
+    public_key = tmp_path / "id.pub"
+    private_key = tmp_path / "id"
+    public_key.write_text("ssh-ed25519 AAAATEST qualification")
+    private_key.write_text("private")
+    monkeypatch.setenv("RUNPOD_API_KEY", "secret")
+    config = RunPodFreshInstallConfig(
+        ssh_public_key_file=public_key,
+        ssh_private_key_file=private_key,
+        image_name="nvidia/cuda-node-neutral",
+        gpu_type_ids=gpu_type_ids or ["NVIDIA L4"],
+        maximum_hourly_cost_usd=2,
+        poll_interval_s=0.001,
+        readiness_timeout_s=0.01,
+    )
+    return RunPodClient(
+        config,
+        client=httpx.Client(
+            base_url="https://api.runpod.io/v2",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+
+
+def test_runpod_tries_each_gpu_type_in_order_until_one_is_accepted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v2 takes one GPU type per request; a refused type falls to the next."""
+
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            gpu = json.loads(request.content)["gpu"]["id"]
+            requested.append(gpu)
+            if gpu == "NVIDIA L4":
+                return httpx.Response(400, json={"title": "no capacity"})
+            return httpx.Response(201, json={"id": "pod-a40", "cost": 0.44})
+        return httpx.Response(404)
+
+    client = _runpod_client(
+        tmp_path, monkeypatch, handler, gpu_type_ids=["NVIDIA L4", "NVIDIA A40"]
+    )
+
+    lease = client.provision(qualification_id="qualification")
+
+    assert requested == ["NVIDIA L4", "NVIDIA A40"]
+    assert lease.pod_id == "pod-a40"
+
+
+def test_runpod_reports_every_refused_gpu_type(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(500, json={"title": "unavailable"})
+        return httpx.Response(404)
+
+    client = _runpod_client(
+        tmp_path, monkeypatch, handler, gpu_type_ids=["NVIDIA L4", "NVIDIA A40"]
+    )
+
+    with pytest.raises(RuntimeError, match="NVIDIA L4: HTTP 500; NVIDIA A40: HTTP 500"):
+        client.provision(qualification_id="qualification")
+
+
+def test_runpod_stops_on_a_rejected_credential(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal posts
+        posts += 1
+        return httpx.Response(401, json={"title": "unauthorized"})
+
+    client = _runpod_client(
+        tmp_path, monkeypatch, handler, gpu_type_ids=["NVIDIA L4", "NVIDIA A40"]
+    )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.provision(qualification_id="qualification")
+    assert posts == 1
+
+
+def test_runpod_deletes_a_pod_that_arrives_with_a_network_volume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deleted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(
+                201,
+                json={
+                    "id": "pod-volume",
+                    "cost": 0.5,
+                    "mounts": {"network": [{"volumeId": "vol", "path": "/workspace"}]},
+                },
+            )
+        if request.method == "DELETE":
+            deleted.append(request.url.path)
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    client = _runpod_client(tmp_path, monkeypatch, handler)
+
+    with pytest.raises(RuntimeError, match="network volume"):
+        client.provision(qualification_id="qualification")
+    assert deleted == ["/v2/pods/pod-volume"]
+
+
+def test_runpod_teardown_accepts_a_terminated_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v2 defines TERMINATED as permanently deleted; it confirms teardown."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(200, json={"id": "pod-1", "status": "TERMINATED"})
+
+    client = _runpod_client(tmp_path, monkeypatch, handler)
+
+    client.terminate_and_confirm("pod-1")
+
+
+def test_runpod_ssh_endpoint_waits_for_runtime_ports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``runtime`` is null until RUNNING; no endpoint is returned before it."""
+
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(200, json={"status": "STARTING", "runtime": None})
+        return httpx.Response(
+            200,
+            json={
+                "status": "RUNNING",
+                "runtime": {
+                    "ports": [
+                        {
+                            "private": 22,
+                            "public": 40022,
+                            "type": "tcp",
+                            "ip": "198.51.100.7",
+                        }
+                    ]
+                },
+            },
+        )
+
+    client = _runpod_client(tmp_path, monkeypatch, handler)
+    client.config = client.config.model_copy(update={"readiness_timeout_s": 1.0})
+    monkeypatch.setattr(runpod_module, "_ssh_banner_ready", lambda *_a, **_k: True)
+
+    endpoint = client.wait_for_ssh("pod-1")
+
+    assert calls == 2
+    assert (endpoint.host, endpoint.port) == ("198.51.100.7", 40022)
 
 
 def test_cancelled_runpod_deadline_does_not_reenter_teardown() -> None:
@@ -4244,9 +4421,23 @@ def test_runpod_ssh_readiness_waits_for_a_real_sshd(
         return httpx.Response(
             200,
             json={
-                "desiredStatus": "RUNNING",
-                "publicIp": "203.0.113.10",
-                "portMappings": {"22": 22198},
+                "status": "RUNNING",
+                "runtime": {
+                    "ports": [
+                        {
+                            "private": 8888,
+                            "public": 31000,
+                            "type": "http",
+                            "ip": "203.0.113.10",
+                        },
+                        {
+                            "private": 22,
+                            "public": 22198,
+                            "type": "tcp",
+                            "ip": "203.0.113.10",
+                        },
+                    ]
+                },
             },
         )
 
@@ -4259,7 +4450,7 @@ def test_runpod_ssh_readiness_waits_for_a_real_sshd(
         readiness_timeout_s=0.05,
     )
     http_client = httpx.Client(
-        base_url="https://rest.runpod.io/v1",
+        base_url="https://api.runpod.io/v2",
         transport=httpx.MockTransport(handler),
     )
     client = RunPodClient(config, client=http_client)
@@ -4298,9 +4489,23 @@ def test_runpod_ssh_readiness_times_out_when_sshd_never_answers(
         return httpx.Response(
             200,
             json={
-                "desiredStatus": "RUNNING",
-                "publicIp": "203.0.113.10",
-                "portMappings": {"22": 22198},
+                "status": "RUNNING",
+                "runtime": {
+                    "ports": [
+                        {
+                            "private": 8888,
+                            "public": 31000,
+                            "type": "http",
+                            "ip": "203.0.113.10",
+                        },
+                        {
+                            "private": 22,
+                            "public": 22198,
+                            "type": "tcp",
+                            "ip": "203.0.113.10",
+                        },
+                    ]
+                },
             },
         )
 
@@ -4313,7 +4518,7 @@ def test_runpod_ssh_readiness_times_out_when_sshd_never_answers(
         readiness_timeout_s=0.02,
     )
     http_client = httpx.Client(
-        base_url="https://rest.runpod.io/v1",
+        base_url="https://api.runpod.io/v2",
         transport=httpx.MockTransport(handler),
     )
     client = RunPodClient(config, client=http_client)
