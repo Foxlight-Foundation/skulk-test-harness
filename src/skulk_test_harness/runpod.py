@@ -11,7 +11,11 @@ import httpx
 
 from skulk_test_harness.models import RunPodFreshInstallConfig
 
-_RUNPOD_API = "https://rest.runpod.io/v1"
+# REST v1 (rest.runpod.io/v1) was retired on 2026-11-15 and its host no
+# longer resolves. v2 nests GPU settings, takes one GPU type per request,
+# reports cost as ``cost``, status as ``status`` and SSH ports under
+# ``runtime.ports``.
+_RUNPOD_API = "https://api.runpod.io/v2"
 
 
 @dataclass(frozen=True)
@@ -43,8 +47,7 @@ class RunPodClient:
         api_key = os.environ.get(config.api_key_environment)
         if not api_key:
             raise ValueError(
-                f"missing RunPod credential environment "
-                f"{config.api_key_environment!r}"
+                f"missing RunPod credential environment {config.api_key_environment!r}"
             )
         self._owned_client = client is None
         self._client = client or httpx.Client(
@@ -71,29 +74,11 @@ class RunPodClient:
         public_key = self.config.ssh_public_key_file.expanduser().read_text().strip()
         if not public_key:
             raise ValueError("RunPod SSH public key file is empty")
-        response = self._client.post(
-            "/pods",
-            json={
-                "name": f"skulk-fresh-{qualification_id[:24]}",
-                "imageName": self.config.image_name,
-                "computeType": "GPU",
-                "cloudType": self.config.cloud_type,
-                "gpuCount": 1,
-                "gpuTypeIds": self.config.gpu_type_ids,
-                "gpuTypePriority": "availability",
-                "containerDiskInGb": self.config.container_disk_gb,
-                "volumeInGb": 0,
-                "ports": ["22/tcp"],
-                "interruptible": False,
-                "env": {"QUALIFICATION_SSH_PUBLIC_KEY": public_key},
-                "dockerEntrypoint": ["/bin/bash", "-lc"],
-                "dockerStartCmd": [_sshd_bootstrap_command()],
-            },
+        payload = self._create_first_available(
+            qualification_id=qualification_id, public_key=public_key
         )
-        response.raise_for_status()
-        payload = _object(response.json())
         pod_id = payload.get("id")
-        cost = _number(payload.get("adjustedCostPerHr", payload.get("costPerHr")))
+        cost = _number(payload.get("cost"))
         if not isinstance(pod_id, str):
             raise RuntimeError("RunPod create response omitted pod id")
         if cost is None:
@@ -107,10 +92,46 @@ class RunPodClient:
             raise RuntimeError(
                 "RunPod hourly cost exceeds configured qualification ceiling"
             )
-        if self.config.require_no_network_volume and payload.get("networkVolume"):
+        if self.config.require_no_network_volume and _has_network_volume(payload):
             self.terminate_and_confirm(pod_id)
             raise RuntimeError("RunPod unexpectedly attached a network volume")
         return lease
+
+    def _create_first_available(
+        self, *, qualification_id: str, public_key: str
+    ) -> dict[str, object]:
+        """Create the pod on the first configured GPU type the provider accepts.
+
+        v2 takes a single GPU type per request, where v1 took a list and chose
+        by availability. Each type is tried in the configured order. A refused
+        request creates no pod, so moving on to the next type cannot orphan one.
+        Sending no ``mounts`` gives the pod no persistent or network storage.
+        """
+
+        failures: list[str] = []
+        for gpu_type in self.config.gpu_type_ids:
+            response = self._client.post(
+                "/pods",
+                json={
+                    "name": f"skulk-fresh-{qualification_id[:24]}",
+                    "cloud": self.config.cloud_type,
+                    "gpu": {"id": gpu_type, "count": 1},
+                    "image": self.config.image_name,
+                    "disk": self.config.container_disk_gb,
+                    "ports": ["22/tcp"],
+                    "env": {"QUALIFICATION_SSH_PUBLIC_KEY": public_key},
+                    "entrypoint": ["/bin/bash", "-lc"],
+                    "cmd": [_sshd_bootstrap_command()],
+                },
+            )
+            if response.status_code in {200, 201}:
+                return _object(response.json())
+            if response.status_code in {401, 403}:
+                response.raise_for_status()
+            failures.append(f"{gpu_type}: HTTP {response.status_code}")
+        raise RuntimeError(
+            "RunPod refused every configured GPU type: " + "; ".join(failures)
+        )
 
     def wait_for_ssh(self, pod_id: str) -> RunPodSshEndpoint:
         """Wait until the clean pod actually accepts SSH on its mapped port.
@@ -125,12 +146,9 @@ class RunPodClient:
         deadline = time.monotonic() + self.config.readiness_timeout_s
         while time.monotonic() < deadline:
             payload = self.get(pod_id)
-            host = payload.get("publicIp")
-            mappings = payload.get("portMappings")
-            raw_port = mappings.get("22") if isinstance(mappings, dict) else None
-            port = _integer(raw_port)
+            host, port = _public_ssh_port(payload)
             if (
-                payload.get("desiredStatus") == "RUNNING"
+                payload.get("status") == "RUNNING"
                 and isinstance(host, str)
                 and host
                 and port is not None
@@ -160,6 +178,9 @@ class RunPodClient:
                 return
             if probe.status_code >= 400:
                 probe.raise_for_status()
+            # v2 defines TERMINATED as "permanently deleted".
+            if _object(probe.json()).get("status") == "TERMINATED":
+                return
             time.sleep(self.config.poll_interval_s)
         raise TimeoutError("RunPod still existed after the teardown deadline")
 
@@ -196,6 +217,37 @@ def _sshd_bootstrap_command() -> str:
         "chmod 700 /root/.ssh; chmod 600 /root/.ssh/authorized_keys; "
         "exec /usr/sbin/sshd -D -e"
     )
+
+
+def _public_ssh_port(payload: dict[str, object]) -> tuple[str | None, int | None]:
+    """Return the public address and port that map to the pod's port 22.
+
+    v2 lists live mappings in ``runtime.ports`` as ``{private, public, type,
+    ip}``; ``runtime`` is null until the pod is RUNNING.
+    """
+
+    runtime = payload.get("runtime")
+    ports = runtime.get("ports") if isinstance(runtime, dict) else None
+    if not isinstance(ports, list):
+        return None, None
+    for entry in ports:
+        if not isinstance(entry, dict):
+            continue
+        if _integer(entry.get("private")) != 22 or entry.get("type") != "tcp":
+            continue
+        host = entry.get("ip")
+        return (host if isinstance(host, str) and host else None), _integer(
+            entry.get("public")
+        )
+    return None, None
+
+
+def _has_network_volume(payload: dict[str, object]) -> bool:
+    """Return whether the provider attached a network volume (``mounts.network``)."""
+
+    mounts = payload.get("mounts")
+    network = mounts.get("network") if isinstance(mounts, dict) else None
+    return bool(network)
 
 
 def _object(value: object) -> dict[str, object]:
