@@ -1709,7 +1709,10 @@ class FreshInstallQualifier:
                 "SKULK_HARNESS_CONFIG": str(config_path),
                 "SKULK_E2E_BATTERY_LOG": str(battery_log),
                 "SKULK_E2E_DELETE_STAGED_MODELS": "1",
-                "SKULK_E2E_FAIL_FAST": "1",
+                # Run every cell after a failure: one environment-bound cell
+                # (a full store disk) must not hide the rest of the battery's
+                # coverage. The verdict still fails on any failed cell.
+                "SKULK_E2E_FAIL_FAST": "0",
                 "SKULK_PUBLISH_RESULTS": "0",
             }
         )
