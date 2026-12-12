@@ -6607,3 +6607,259 @@ def test_both_chat_and_vision_failures_are_reported_together() -> None:
     assert message is not None
     assert "I can't assist with that." in message
     assert "a blue triangle" in message
+
+
+def test_fleet_check_failure_is_recorded_and_the_run_continues(
+    tmp_path: Path,
+) -> None:
+    """A failed model check fails its stage and the leg, but later stages run."""
+
+    report = _report_with([])
+    journal = fresh_install_module._LifecycleJournal(  # pyright: ignore[reportPrivateUsage]
+        report,
+        ReportWriter(tmp_path / "runs"),
+    )
+    continue_after = fresh_install_module._continue_after_check_failure  # pyright: ignore[reportPrivateUsage]
+    deferred = fresh_install_module._DeferredCheckError  # pyright: ignore[reportPrivateUsage]
+
+    with continue_after(report, journal, _healthy_fleet), journal.stage("dashboard fleet journey: a"):
+        raise deferred("dashboard journey failed for a")
+    with continue_after(report, journal, _healthy_fleet), journal.stage("direct fleet API parity: a"):
+        pass
+
+    assert [stage.status for stage in report.lifecycle] == ["failed", "passed"]
+    assert report.lifecycle[0].message == "dashboard journey failed for a"
+    blocking = fresh_install_module._blocking_issues(report)  # pyright: ignore[reportPrivateUsage]
+    assert [issue.message for issue in blocking] == [
+        "fresh-install fleet check failed: dashboard journey failed for a"
+    ]
+
+
+def test_infrastructure_failure_still_ends_the_run(tmp_path: Path) -> None:
+    """Only check failures are deferred; anything else still propagates."""
+
+    report = _report_with([])
+    journal = fresh_install_module._LifecycleJournal(  # pyright: ignore[reportPrivateUsage]
+        report,
+        ReportWriter(tmp_path / "runs"),
+    )
+    continue_after = fresh_install_module._continue_after_check_failure  # pyright: ignore[reportPrivateUsage]
+
+    with (
+        pytest.raises(RuntimeError, match="member 3 stopped"),
+        continue_after(report, journal, _healthy_fleet),
+        journal.stage("dashboard fleet journey: a"),
+    ):
+        raise RuntimeError("member 3 stopped")
+
+    assert [stage.status for stage in report.lifecycle] == ["failed"]
+    assert fresh_install_module._blocking_issues(report) == []  # pyright: ignore[reportPrivateUsage]
+
+
+def _healthy_fleet() -> None:
+    """Runtime check for a fleet and lease that are still healthy."""
+
+
+def test_lost_lease_during_a_failed_check_still_ends_the_run(
+    tmp_path: Path,
+) -> None:
+    """A check that failed because the lease went away must not be deferred."""
+
+    report = _report_with([])
+    journal = fresh_install_module._LifecycleJournal(  # pyright: ignore[reportPrivateUsage]
+        report,
+        ReportWriter(tmp_path / "runs"),
+    )
+    continue_after = fresh_install_module._continue_after_check_failure  # pyright: ignore[reportPrivateUsage]
+    deferred = fresh_install_module._DeferredCheckError  # pyright: ignore[reportPrivateUsage]
+
+    def _lease_lost() -> None:
+        raise RuntimeError("fleet lease lost")
+
+    with (
+        pytest.raises(RuntimeError, match="fleet lease lost"),
+        continue_after(report, journal, _lease_lost),
+        journal.stage("dashboard fleet journey: a"),
+    ):
+        raise deferred("dashboard journey failed for a")
+
+    assert [stage.status for stage in report.lifecycle] == ["failed"]
+    assert fresh_install_module._blocking_issues(report) == []  # pyright: ignore[reportPrivateUsage]
+
+
+def test_unlaunched_model_skips_its_engine_and_api_checks_and_the_run_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A journey that never launched its model must not end the fleet run."""
+
+    apple = _whole_fleet_target("apple")
+    amd = FreshInstallTarget.model_validate(
+        {
+            **_whole_fleet_target("amd").model_dump(),
+            "expected_backends": ["llama_server", "llama_server-vulkan"],
+            "served_engine_contract": ServedEngineContract(
+                backend="llama_server-vulkan"
+            ).model_dump(),
+        }
+    )
+    unlaunched_model = "unsloth/Llama-3.2-1B-Instruct-GGUF"
+    artifact_directory = tmp_path / "artifacts"
+    artifact_directory.mkdir()
+    report = FreshInstallQualificationReport(
+        qualification_id="continue",
+        profile="candidate",
+        platform="mixed",
+        hardware_class="mixed",
+        started_at=datetime.now(UTC),
+        install=InstallProvenance(
+            mode="fresh_install",
+            environment="fresh_install",
+            expected_commit="c" * 40,
+        ),
+    )
+    journal = fresh_install_module._LifecycleJournal(  # pyright: ignore[reportPrivateUsage]
+        report,
+        ReportWriter(tmp_path / "runs"),
+    )
+
+    class Client:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> "Client":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def resolved_thinking_toggle_by_model(self) -> dict[str, bool]:
+            return {}
+
+        def resolved_image_input_by_model(self) -> dict[str, bool]:
+            return {"mlx-community/Qwen3.5-2B-4bit": True}
+
+        def find_placements_for_model(self, _model_id: str) -> list[PlacementResult]:
+            return []
+
+    class RuntimeMonitor:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> "RuntimeMonitor":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def raise_if_failed(self) -> None:
+            pass
+
+    class Dashboard:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def qualify(
+            self, *, model_id: str, vision_contract: str, fixture: object
+        ) -> DashboardJourneyOutcome:
+            del vision_contract, fixture
+            if model_id == unlaunched_model:
+                return DashboardJourneyOutcome(
+                    model_id=model_id,
+                    found=True,
+                    launched=False,
+                    passed=False,
+                    message=f"Launch timed out for {model_id}",
+                )
+            return DashboardJourneyOutcome(model_id=model_id, passed=True)
+
+        def qualify_experience(
+            self, *, model_id: str, expected_node_count: int
+        ) -> DashboardExperienceEvidence:
+            return DashboardExperienceEvidence(
+                model_id=model_id,
+                settings_opened=True,
+                settings_saved=True,
+                topology_expected_nodes=expected_node_count,
+                topology_visible_nodes=expected_node_count,
+                request_failure_visible=True,
+                request_retry_passed=True,
+                webkit_loaded=True,
+                webkit_text_chat_passed=True,
+                passed=True,
+            )
+
+    class Heartbeat:
+        def raise_if_failed(self) -> None:
+            pass
+
+    def _no_engine_probe(**_kwargs: object) -> None:
+        raise AssertionError("the unlaunched model's engine must not be probed")
+
+    text_calls: list[str] = []
+
+    def _direct_text(*_args: object, **kwargs: object) -> SimpleNamespace:
+        text_calls.append(str(kwargs["model_id"]))
+        return SimpleNamespace(passed=True, response="ok")
+
+    monkeypatch.setattr(fresh_install_module, "SkulkClient", Client)
+    monkeypatch.setattr(fresh_install_module, "_FreshRuntimeMonitor", RuntimeMonitor)
+    monkeypatch.setattr(fresh_install_module, "DashboardQualifier", Dashboard)
+    monkeypatch.setattr(
+        fresh_install_module, "_qualify_served_engine_fleet", _no_engine_probe
+    )
+    monkeypatch.setattr(
+        fresh_install_module,
+        "assert_fresh_cluster",
+        lambda *_args, **_kwargs: frozenset({"node-a", "node-b"}),
+    )
+    monkeypatch.setattr(fresh_install_module, "qualify_direct_text", _direct_text)
+    monkeypatch.setattr(
+        fresh_install_module,
+        "qualify_direct_vision",
+        lambda *_args, **_kwargs: VisionFixtureEvidence(
+            channel="api",
+            fixture_sha256="3" * 64,
+            code_sha256="4" * 64,
+            expected_shape="square",
+            expected_color="green",
+            response_matched_code=True,
+            response_matched_attribute=True,
+            passed=True,
+        ),
+    )
+    monkeypatch.setattr(
+        fresh_install_module, "_wait_for_no_placement", lambda *_args, **_kwargs: None
+    )
+
+    qualifier = fresh_install_module.FreshInstallQualifier(
+        HarnessConfig(fresh_install=FreshInstallConfig())
+    )
+    members = cast(
+        list[fresh_install_module._PhysicalFleetMemberRuntime],  # pyright: ignore[reportPrivateUsage]
+        [SimpleNamespace(target=apple), SimpleNamespace(target=amd)],
+    )
+    qualifier._qualify_fleet_models(  # pyright: ignore[reportPrivateUsage]
+        api_base_url="http://127.0.0.1:42000",
+        members=members,
+        contract_members=members,
+        expected_node_ids=frozenset({"node-a", "node-b"}),
+        report=report,
+        journal=journal,
+        artifact_directory=artifact_directory,
+        heartbeat=cast(AuthoritativeLeaseHeartbeat, Heartbeat()),
+    )
+
+    assert unlaunched_model not in text_calls
+    assert "mlx-community/Qwen3.5-2B-4bit" in text_calls
+    stages = {stage.name: stage.status for stage in report.lifecycle}
+    assert stages[f"dashboard fleet journey: {unlaunched_model}"] == "failed"
+    assert f"served engine fleet contract: {unlaunched_model}" not in stages
+    assert f"stop temporary fleet placement: {unlaunched_model}" in stages
+    assert stages["dashboard release experience"] == "passed"
+    assert [
+        issue.message for issue in fresh_install_module._blocking_issues(report)  # pyright: ignore[reportPrivateUsage]
+    ] == [
+        "fresh-install fleet check failed: "
+        f"Launch timed out for {unlaunched_model}"
+    ]
