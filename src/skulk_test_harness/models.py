@@ -481,6 +481,27 @@ class FreshInstallPhysicalFleet(HarnessBaseModel):
         gt=0,
         description="Hard wall-clock limit for the complete fresh-fleet battery.",
     )
+    original_segments: list[list[str]] | None = Field(
+        default=None,
+        description=(
+            "How the members are grouped into separate live clusters before the "
+            "run, when they are not one cluster (for example two development "
+            "segments). Each group must list members exactly once. The original "
+            "services are checked and restored per group; the fresh install "
+            "still joins every member into one cluster. Omitted means all members "
+            "form one original cluster."
+        ),
+    )
+    allow_running_models: bool = Field(
+        default=False,
+        description=(
+            "Start even though the original fleet is serving models. Stopping the "
+            "original services stops them, and Skulk's restart recovery brings "
+            "them back when the services are restored. The report records each "
+            "segment's running instance count. Off by default: an operator must "
+            "opt in to interrupting live work."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_members(self) -> "FreshInstallPhysicalFleet":
@@ -501,6 +522,14 @@ class FreshInstallPhysicalFleet(HarnessBaseModel):
             raise ValueError("physical fleet qualification_targets must be members")
         if len(set(self.qualification_targets)) != len(self.qualification_targets):
             raise ValueError("physical fleet qualification_targets must be unique")
+        if self.original_segments is not None:
+            grouped = [name for segment in self.original_segments for name in segment]
+            if any(not segment for segment in self.original_segments):
+                raise ValueError("physical fleet original_segments cannot be empty")
+            if sorted(grouped) != sorted(self.member_targets):
+                raise ValueError(
+                    "physical fleet original_segments must list every member exactly once"
+                )
         return self
 
 

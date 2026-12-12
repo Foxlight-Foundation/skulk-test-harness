@@ -14,7 +14,7 @@ import socket
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -95,6 +95,9 @@ class _PhysicalFleetMemberRuntime:
     temporary_root: str | None = None
     skulk_process: subprocess.Popen[bytes] | None = None
     skulk_log_handle: BinaryIO | None = None
+    # Ordinals of the members in this member's original live cluster. Empty
+    # means the whole declared fleet, the single-cluster case.
+    original_segment: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -737,6 +740,7 @@ class FreshInstallQualifier:
                 start=1,
             )
         ]
+        _assign_original_segments(fleet, members)
         entrypoint = next(
             member
             for member in members
@@ -1137,7 +1141,7 @@ class FreshInstallQualifier:
                         diagnostics = client.get_diagnostics_node()
                         observed_node_ids = assert_fresh_cluster(
                             client,
-                            expected_node_count=expected_node_count,
+                            expected_node_count=_original_segment_size(member, members),
                         )
                     return (
                         local_port,
@@ -1166,31 +1170,45 @@ class FreshInstallQualifier:
                         diagnostics,
                     )
                     observed_member_node_ids[member.ordinal] = observed_node_ids
-                _assert_declared_member_topologies(
-                    expected_node_count=expected_node_count,
-                    local_node_ids=(
-                        node_id
-                        for node_id, _node_count, _diagnostics in original_api.values()
-                    ),
-                    member_observed_node_ids=(
-                        observed_member_node_ids[member.ordinal] for member in members
-                    ),
+                _assert_original_segment_topologies(
+                    members,
+                    local_node_ids={
+                        ordinal: node_id
+                        for ordinal, (node_id, _count, _diagnostics) in original_api.items()
+                    },
+                    member_observed_node_ids=observed_member_node_ids,
                 )
-                assert entrypoint.local_port is not None
-                with SkulkClient(f"http://127.0.0.1:{entrypoint.local_port}") as client:
-                    original_state = client.get_state()
-                instances = original_state.get("instances")
-                runners = original_state.get("runners")
-                if (
-                    isinstance(instances, dict)
-                    and instances
-                    or isinstance(runners, dict)
-                    and runners
-                ):
-                    raise RuntimeError(
-                        "physical fleet must be idle before fresh-install "
-                        "qualification; active instances or runners were observed"
+                for segment in _original_segment_leaders(members):
+                    assert segment.local_port is not None
+                    with SkulkClient(
+                        f"http://127.0.0.1:{segment.local_port}"
+                    ) as client:
+                        original_state = client.get_state()
+                    instances = original_state.get("instances")
+                    runners = original_state.get("runners")
+                    busy = (
+                        isinstance(instances, dict)
+                        and instances
+                        or isinstance(runners, dict)
+                        and runners
                     )
+                    if busy and not fleet.allow_running_models:
+                        raise RuntimeError(
+                            "physical fleet must be idle before fresh-install "
+                            "qualification; active instances or runners were observed"
+                        )
+                    if busy:
+                        count = len(instances) if isinstance(instances, dict) else 0
+                        report.issues.append(
+                            Issue(
+                                severity="warning",
+                                message=(
+                                    f"original cluster of member {segment.ordinal} was "
+                                    f"serving {count} instance(s); they stop with its "
+                                    "services and return through restart recovery"
+                                ),
+                            )
+                        )
                 heartbeat.raise_if_failed()
 
             with journal.stage("capture recovery snapshots for every member"):
@@ -2249,10 +2267,16 @@ class FreshInstallQualifier:
                 restored_local_node_ids.append(node_id)
                 restored_member_node_ids.append(observed_node_ids)
             if not failures:
-                _assert_declared_member_topologies(
-                    expected_node_count=len(members),
-                    local_node_ids=restored_local_node_ids,
-                    member_observed_node_ids=restored_member_node_ids,
+                _assert_original_segment_topologies(
+                    members,
+                    local_node_ids={
+                        member.ordinal: node_id
+                        for member, node_id, _count, _observed in restored_observations
+                    },
+                    member_observed_node_ids={
+                        member.ordinal: observed
+                        for member, _node_id, _count, observed in restored_observations
+                    },
                 )
             if failures:
                 raise RuntimeError("; ".join(failures))
@@ -3015,6 +3039,74 @@ def _assert_declared_member_topologies(
             f"member views {mismatched_members}"
         )
     return declared_node_ids
+
+
+def _assign_original_segments(
+    fleet: FreshInstallPhysicalFleet,
+    members: Sequence[_PhysicalFleetMemberRuntime],
+) -> None:
+    """Record each member's original live cluster from the fleet's segments."""
+
+    if fleet.original_segments is None:
+        return
+    ordinals = {member.target_name: member.ordinal for member in members}
+    for segment in fleet.original_segments:
+        group = frozenset(ordinals[name] for name in segment)
+        for member in members:
+            if member.ordinal in group:
+                member.original_segment = group
+
+
+def _original_segment_size(
+    member: _PhysicalFleetMemberRuntime,
+    members: Sequence[_PhysicalFleetMemberRuntime],
+) -> int:
+    """Return how many nodes the member's original live cluster holds."""
+
+    return len(member.original_segment) if member.original_segment else len(members)
+
+
+def _original_segment_groups(
+    members: Sequence[_PhysicalFleetMemberRuntime],
+) -> list[list[_PhysicalFleetMemberRuntime]]:
+    """Group members by original live cluster, in declaration order."""
+
+    groups: dict[frozenset[int], list[_PhysicalFleetMemberRuntime]] = {}
+    everyone = frozenset(member.ordinal for member in members)
+    for member in members:
+        groups.setdefault(member.original_segment or everyone, []).append(member)
+    return list(groups.values())
+
+
+def _original_segment_leaders(
+    members: Sequence[_PhysicalFleetMemberRuntime],
+) -> list[_PhysicalFleetMemberRuntime]:
+    """Return the first member of each original live cluster."""
+
+    return [group[0] for group in _original_segment_groups(members)]
+
+
+def _assert_original_segment_topologies(
+    members: Sequence[_PhysicalFleetMemberRuntime],
+    *,
+    local_node_ids: Mapping[int, str],
+    member_observed_node_ids: Mapping[int, frozenset[str]],
+) -> None:
+    """Require every original live cluster to observe exactly its own members.
+
+    With one original cluster this is the declared-fleet check. With separate
+    segments each segment is checked on its own, so no member may see a node of
+    another segment or miss one of its own.
+    """
+
+    for group in _original_segment_groups(members):
+        _assert_declared_member_topologies(
+            expected_node_count=len(group),
+            local_node_ids=(local_node_ids[member.ordinal] for member in group),
+            member_observed_node_ids=(
+                member_observed_node_ids[member.ordinal] for member in group
+            ),
+        )
 
 
 def _aggregate_digests(digests: Iterable[str]) -> str:
@@ -4049,7 +4141,7 @@ def _wait_for_restored_declared_topology(
                     node_id = client.get_node_id()
                     observed_node_ids = assert_fresh_cluster(
                         client,
-                        expected_node_count=len(members),
+                        expected_node_count=_original_segment_size(member, members),
                     )
                 observations.append(
                     (
@@ -4059,13 +4151,14 @@ def _wait_for_restored_declared_topology(
                         observed_node_ids,
                     )
                 )
-            _assert_declared_member_topologies(
-                expected_node_count=len(members),
-                local_node_ids=(node_id for _, node_id, _, _ in observations),
-                member_observed_node_ids=(
-                    observed_node_ids
-                    for _, _, _, observed_node_ids in observations
-                ),
+            _assert_original_segment_topologies(
+                members,
+                local_node_ids={
+                    member.ordinal: node_id for member, node_id, _, _ in observations
+                },
+                member_observed_node_ids={
+                    member.ordinal: observed for member, _, _, observed in observations
+                },
             )
             return observations
         except Exception as exception:  # noqa: BLE001 - restored peers converge
