@@ -308,6 +308,49 @@ class _LifecycleJournal:
         self.writer.write_fresh_install(self.report)
 
 
+class _DeferredCheckError(RuntimeError):
+    """A model or dashboard check failed while the fleet itself stayed usable.
+
+    The run records it and goes on, so one qualification reports every failing
+    check plus the complete E2E battery. Stopping at the first one meant a
+    three-hour run surfaced a single problem, and the battery, which runs
+    last, was never reached. Infrastructure failures (a member down, a lost
+    lease, an interruption) are not deferred: they still end the run.
+    """
+
+
+class _ContinueAfterCheckFailure(AbstractContextManager[None]):
+    """Record a deferred check failure as an error issue instead of raising."""
+
+    def __init__(
+        self, report: FreshInstallQualificationReport, journal: "_LifecycleJournal"
+    ) -> None:
+        self._report = report
+        self._journal = journal
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, exc_type: object, exc: object, _traceback: object) -> bool:
+        if not isinstance(exc, _DeferredCheckError):
+            return False
+        # An error issue alone fails the leg (see _blocking_issues), so the
+        # verdict is unchanged; only the remaining checks get to run.
+        self._report.issues.append(
+            Issue(severity="error", message=f"fresh-install fleet check failed: {exc}")
+        )
+        self._journal.persist()
+        return True
+
+
+def _continue_after_check_failure(
+    report: FreshInstallQualificationReport, journal: "_LifecycleJournal"
+) -> _ContinueAfterCheckFailure:
+    """Let the remaining fleet checks run after one check fails."""
+
+    return _ContinueAfterCheckFailure(report, journal)
+
+
 class _StageContext(AbstractContextManager[FreshInstallLifecycleStage]):
     def __init__(self, journal: _LifecycleJournal, name: str) -> None:
         self._journal = journal
@@ -1981,7 +2024,10 @@ class FreshInstallQualifier:
                 enable_thinking = (
                     False if thinking_toggles.get(model_id, False) else None
                 )
-                with journal.stage(f"dashboard fleet journey: {model_id}"):
+                with (
+                    _continue_after_check_failure(report, journal),
+                    journal.stage(f"dashboard fleet journey: {model_id}"),
+                ):
                     expectation = _browser_vision_expectation(
                         model_id,
                         vision_models=target.vision_models,
@@ -1998,14 +2044,17 @@ class FreshInstallQualifier:
                     report.browser.append(outcome)
                     journal.persist()
                     if not outcome.passed:
-                        raise RuntimeError(
+                        raise _DeferredCheckError(
                             outcome.message
                             or f"dashboard journey failed for {model_id}"
                         )
                     check_fresh_runtime()
 
                 if target.served_engine_contract is not None:
-                    with journal.stage(f"served engine fleet contract: {model_id}"):
+                    with (
+                        _continue_after_check_failure(report, journal),
+                        journal.stage(f"served engine fleet contract: {model_id}"),
+                    ):
                         evidence = _qualify_served_engine_fleet(
                             members=[
                                 member
@@ -2021,7 +2070,7 @@ class FreshInstallQualifier:
                         report.served_engines.append(evidence)
                         journal.persist()
                         if not evidence.passed:
-                            raise RuntimeError(
+                            raise _DeferredCheckError(
                                 "fresh served-engine fleet contract failed for "
                                 f"{model_id}: expected --parallel "
                                 f"{evidence.expected_parallel}, observed "
@@ -2033,14 +2082,17 @@ class FreshInstallQualifier:
                             )
                         check_fresh_runtime()
 
-                with journal.stage(f"direct fleet API parity: {model_id}"):
+                with (
+                    _continue_after_check_failure(report, journal),
+                    journal.stage(f"direct fleet API parity: {model_id}"),
+                ):
                     text_outcome = qualify_direct_text(
                         client,
                         model_id=model_id,
                         enable_thinking=enable_thinking,
                     )
                     if not text_outcome.passed:
-                        raise RuntimeError(
+                        raise _DeferredCheckError(
                             f"direct text API parity failed for {model_id}; "
                             f"the model replied: {text_outcome.response!r}"
                         )
@@ -2060,7 +2112,7 @@ class FreshInstallQualifier:
                         report.api_vision.append(vision_outcome)
                         journal.persist()
                         if not vision_outcome.passed:
-                            raise RuntimeError(
+                            raise _DeferredCheckError(
                                 f"direct vision API parity failed for {model_id}; "
                                 "matches: "
                                 f"code={vision_outcome.response_matched_code}, "
@@ -2089,7 +2141,10 @@ class FreshInstallQualifier:
                     )
                     check_fresh_runtime()
 
-            with journal.stage("dashboard release experience"):
+            with (
+                _continue_after_check_failure(report, journal),
+                journal.stage("dashboard release experience"),
+            ):
                 experience = dashboard.qualify_experience(
                     model_id=primary_chat_model,
                     expected_node_count=len(members),
@@ -2097,14 +2152,17 @@ class FreshInstallQualifier:
                 report.dashboard_experience = experience
                 journal.persist()
                 if not experience.passed:
-                    raise RuntimeError(
+                    raise _DeferredCheckError(
                         experience.message or "dashboard release experience failed"
                     )
                 check_fresh_runtime()
 
             temporary_models = [primary_chat_model]
             if audio_contract is not None:
-                with journal.stage("dashboard audio experience"):
+                with (
+                    _continue_after_check_failure(report, journal),
+                    journal.stage("dashboard audio experience"),
+                ):
                     audio_evidence = dashboard.qualify_audio(
                         chat_model_id=primary_chat_model,
                         speech_synthesis_model=(audio_contract.speech_synthesis_model),
@@ -2115,7 +2173,7 @@ class FreshInstallQualifier:
                     report.dashboard_audio = audio_evidence
                     journal.persist()
                     if not audio_evidence.passed:
-                        raise RuntimeError(
+                        raise _DeferredCheckError(
                             audio_evidence.message
                             or "dashboard audio experience failed"
                         )

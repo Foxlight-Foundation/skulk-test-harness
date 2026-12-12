@@ -6607,3 +6607,50 @@ def test_both_chat_and_vision_failures_are_reported_together() -> None:
     assert message is not None
     assert "I can't assist with that." in message
     assert "a blue triangle" in message
+
+
+def test_fleet_check_failure_is_recorded_and_the_run_continues(
+    tmp_path: Path,
+) -> None:
+    """A failed model check fails its stage and the leg, but later stages run."""
+
+    report = _report_with([])
+    journal = fresh_install_module._LifecycleJournal(  # pyright: ignore[reportPrivateUsage]
+        report,
+        ReportWriter(tmp_path / "runs"),
+    )
+    continue_after = fresh_install_module._continue_after_check_failure  # pyright: ignore[reportPrivateUsage]
+    deferred = fresh_install_module._DeferredCheckError  # pyright: ignore[reportPrivateUsage]
+
+    with continue_after(report, journal), journal.stage("dashboard fleet journey: a"):
+        raise deferred("dashboard journey failed for a")
+    with continue_after(report, journal), journal.stage("direct fleet API parity: a"):
+        pass
+
+    assert [stage.status for stage in report.lifecycle] == ["failed", "passed"]
+    assert report.lifecycle[0].message == "dashboard journey failed for a"
+    blocking = fresh_install_module._blocking_issues(report)  # pyright: ignore[reportPrivateUsage]
+    assert [issue.message for issue in blocking] == [
+        "fresh-install fleet check failed: dashboard journey failed for a"
+    ]
+
+
+def test_infrastructure_failure_still_ends_the_run(tmp_path: Path) -> None:
+    """Only check failures are deferred; anything else still propagates."""
+
+    report = _report_with([])
+    journal = fresh_install_module._LifecycleJournal(  # pyright: ignore[reportPrivateUsage]
+        report,
+        ReportWriter(tmp_path / "runs"),
+    )
+    continue_after = fresh_install_module._continue_after_check_failure  # pyright: ignore[reportPrivateUsage]
+
+    with (
+        pytest.raises(RuntimeError, match="member 3 stopped"),
+        continue_after(report, journal),
+        journal.stage("dashboard fleet journey: a"),
+    ):
+        raise RuntimeError("member 3 stopped")
+
+    assert [stage.status for stage in report.lifecycle] == ["failed"]
+    assert fresh_install_module._blocking_issues(report) == []  # pyright: ignore[reportPrivateUsage]
