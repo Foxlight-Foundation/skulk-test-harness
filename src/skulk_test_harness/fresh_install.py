@@ -2039,6 +2039,11 @@ class FreshInstallQualifier:
                 enable_thinking = (
                     False if thinking_toggles.get(model_id, False) else None
                 )
+                # A journey that failed before its model became ready leaves no
+                # runner to probe or query: the engine and API checks would
+                # fail on the missing prerequisite and the dashboard failure
+                # is already recorded. Skip them, but still stop the placement.
+                model_launched = True
                 with (
                     _continue_after_check_failure(
                         report, journal, check_fresh_runtime
@@ -2060,6 +2065,7 @@ class FreshInstallQualifier:
                     )
                     report.browser.append(outcome)
                     journal.persist()
+                    model_launched = outcome.passed or outcome.launched
                     if not outcome.passed:
                         raise _DeferredCheckError(
                             outcome.message
@@ -2067,7 +2073,7 @@ class FreshInstallQualifier:
                         )
                     check_fresh_runtime()
 
-                if target.served_engine_contract is not None:
+                if model_launched and target.served_engine_contract is not None:
                     with (
                         _continue_after_check_failure(
                             report, journal, check_fresh_runtime
@@ -2101,49 +2107,50 @@ class FreshInstallQualifier:
                             )
                         check_fresh_runtime()
 
-                with (
-                    _continue_after_check_failure(
-                        report, journal, check_fresh_runtime
-                    ),
-                    journal.stage(f"direct fleet API parity: {model_id}"),
-                ):
-                    text_outcome = qualify_direct_text(
-                        client,
-                        model_id=model_id,
-                        enable_thinking=enable_thinking,
-                    )
-                    if not text_outcome.passed:
-                        raise _DeferredCheckError(
-                            f"direct text API parity failed for {model_id}; "
-                            f"the model replied: {text_outcome.response!r}"
-                        )
-                    if model_id in target.vision_models:
-                        api_fixture = generate_vision_fixture()
-                        api_fixture.write(
-                            artifact_directory
-                            / "api-fixtures"
-                            / f"{_safe_model_name(model_id)}.png"
-                        )
-                        vision_outcome = qualify_direct_vision(
+                if model_launched:
+                    with (
+                        _continue_after_check_failure(
+                            report, journal, check_fresh_runtime
+                        ),
+                        journal.stage(f"direct fleet API parity: {model_id}"),
+                    ):
+                        text_outcome = qualify_direct_text(
                             client,
                             model_id=model_id,
-                            fixture=api_fixture,
                             enable_thinking=enable_thinking,
                         )
-                        report.api_vision.append(vision_outcome)
-                        journal.persist()
-                        if not vision_outcome.passed:
+                        if not text_outcome.passed:
                             raise _DeferredCheckError(
-                                f"direct vision API parity failed for {model_id}; "
-                                "matches: "
-                                f"code={vision_outcome.response_matched_code}, "
-                                f"color={vision_outcome.response_matched_color}, "
-                                f"shape={vision_outcome.response_matched_shape}, "
-                                f"format={vision_outcome.response_matched_format}; "
-                                "redacted reply: "
-                                f"{vision_outcome.response_excerpt!r}"
+                                f"direct text API parity failed for {model_id}; "
+                                f"the model replied: {text_outcome.response!r}"
                             )
-                    check_fresh_runtime()
+                        if model_id in target.vision_models:
+                            api_fixture = generate_vision_fixture()
+                            api_fixture.write(
+                                artifact_directory
+                                / "api-fixtures"
+                                / f"{_safe_model_name(model_id)}.png"
+                            )
+                            vision_outcome = qualify_direct_vision(
+                                client,
+                                model_id=model_id,
+                                fixture=api_fixture,
+                                enable_thinking=enable_thinking,
+                            )
+                            report.api_vision.append(vision_outcome)
+                            journal.persist()
+                            if not vision_outcome.passed:
+                                raise _DeferredCheckError(
+                                    f"direct vision API parity failed for {model_id}; "
+                                    "matches: "
+                                    f"code={vision_outcome.response_matched_code}, "
+                                    f"color={vision_outcome.response_matched_color}, "
+                                    f"shape={vision_outcome.response_matched_shape}, "
+                                    f"format={vision_outcome.response_matched_format}; "
+                                    "redacted reply: "
+                                    f"{vision_outcome.response_excerpt!r}"
+                                )
+                        check_fresh_runtime()
 
                 if model_id == primary_chat_model:
                     continue
