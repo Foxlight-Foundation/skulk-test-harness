@@ -281,6 +281,15 @@ budget, qualification evicts every harness-created model after its instance is
 verified and torn down. Configured-fleet runs retain their warm-cache behavior
 unless the operator explicitly requests the same cleanup.
 
+A fleet that runs as several separate live clusters before the run (for
+example two development segments) declares them under `original_segments`, a
+list of member groups. The original services are checked before the run, and
+restored after it, one segment at a time; the fresh install still joins every
+member into one cluster. The original fleet must be idle unless the fleet sets
+`allow_running_models: true`: then stopping its services stops those models,
+Skulk's restart recovery brings them back on restoration, and the report
+records how many instances each segment was serving.
+
 Use `fresh-install diagnose --physical-fleet <name>` or
 `fresh-install diagnose --target <name>` to debug one leg. A diagnostic pass is
 never a release qualification and cannot satisfy the release gate.
