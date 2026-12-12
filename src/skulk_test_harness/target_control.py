@@ -58,8 +58,13 @@ class SshTargetController:
         *,
         timeout_s: float | None = None,
         check: bool = True,
+        input_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        """Run one remote shell command without exposing it in reports."""
+        """Run one remote shell command without exposing it in reports.
+
+        ``input_text`` is sent on the command's standard input, for payloads
+        too large for one command-line argument.
+        """
 
         return subprocess.run(
             [*self._ssh_prefix(), self._destination, command],
@@ -67,6 +72,7 @@ class SshTargetController:
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            input=input_text,
         )
 
     def start(
@@ -169,11 +175,14 @@ class SshTargetController:
         config_paths = json.dumps(self.target.original_config_paths)
         remote_command = _snapshot_command(
             qualification_id=qualification_id,
-            encoded_manifest=encoded_manifest,
             config_paths=config_paths,
             retention_days=retention_days,
         )
-        result = self.run(remote_command, timeout_s=120)
+        # The manifest carries the node's diagnostics, which grow with the
+        # models it serves (160 KB on a node running two). As one command-line
+        # variable it passed Linux's 128 KB per-argument limit and the snapshot
+        # could not start, so it travels on standard input.
+        result = self.run(remote_command, timeout_s=120, input_text=encoded_manifest)
         response = json.loads(result.stdout)
         remote_path = response.get("path")
         remote_sha256 = response.get("sha256")
@@ -414,14 +423,16 @@ def _base64_json(payload: object) -> str:
 def _snapshot_command(
     *,
     qualification_id: str,
-    encoded_manifest: str,
     config_paths: str,
     retention_days: int,
 ) -> str:
-    """Build the portable remote archive command."""
+    """Build the portable remote archive command.
+
+    The base64 manifest is read from standard input.
+    """
 
     script = (
-        "import base64,hashlib,json,os,pathlib,shutil,tarfile,time;"
+        "import base64,hashlib,json,os,pathlib,shutil,sys,tarfile,time;"
         "qid=os.environ['QID'];"
         "root=pathlib.Path.home()/'.local/state/skulk-test-harness/recovery';"
         "root.mkdir(parents=True,exist_ok=True,mode=0o700);"
@@ -429,7 +440,7 @@ def _snapshot_command(
         "[(p.unlink()) for p in root.glob('*.tar.gz') if p.stat().st_mtime<cutoff];"
         "stage=root/(qid+'.stage');"
         "shutil.rmtree(stage,ignore_errors=True);stage.mkdir(mode=0o700);"
-        "(stage/'manifest.json').write_bytes(base64.b64decode(os.environ['MANIFEST']));"
+        "(stage/'manifest.json').write_bytes(base64.b64decode(sys.stdin.read()));"
         "paths=json.loads(os.environ['CONFIG_PATHS']);"
         "[(shutil.copy2(path,stage/('config-'+str(index)))) "
         "for index,path in enumerate(paths) if pathlib.Path(path).is_file()];"
@@ -442,7 +453,6 @@ def _snapshot_command(
     environment = (
         f"QID={shlex.quote(qualification_id)} "
         f"RETENTION={retention_days} "
-        f"MANIFEST={shlex.quote(encoded_manifest)} "
         f"CONFIG_PATHS={shlex.quote(config_paths)}"
     )
     return f"{environment} python3 -c {shlex.quote(script)}"
