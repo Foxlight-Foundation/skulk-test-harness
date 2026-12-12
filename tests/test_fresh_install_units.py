@@ -6622,9 +6622,9 @@ def test_fleet_check_failure_is_recorded_and_the_run_continues(
     continue_after = fresh_install_module._continue_after_check_failure  # pyright: ignore[reportPrivateUsage]
     deferred = fresh_install_module._DeferredCheckError  # pyright: ignore[reportPrivateUsage]
 
-    with continue_after(report, journal), journal.stage("dashboard fleet journey: a"):
+    with continue_after(report, journal, _healthy_fleet), journal.stage("dashboard fleet journey: a"):
         raise deferred("dashboard journey failed for a")
-    with continue_after(report, journal), journal.stage("direct fleet API parity: a"):
+    with continue_after(report, journal, _healthy_fleet), journal.stage("direct fleet API parity: a"):
         pass
 
     assert [stage.status for stage in report.lifecycle] == ["failed", "passed"]
@@ -6647,10 +6647,41 @@ def test_infrastructure_failure_still_ends_the_run(tmp_path: Path) -> None:
 
     with (
         pytest.raises(RuntimeError, match="member 3 stopped"),
-        continue_after(report, journal),
+        continue_after(report, journal, _healthy_fleet),
         journal.stage("dashboard fleet journey: a"),
     ):
         raise RuntimeError("member 3 stopped")
+
+    assert [stage.status for stage in report.lifecycle] == ["failed"]
+    assert fresh_install_module._blocking_issues(report) == []  # pyright: ignore[reportPrivateUsage]
+
+
+def _healthy_fleet() -> None:
+    """Runtime check for a fleet and lease that are still healthy."""
+
+
+def test_lost_lease_during_a_failed_check_still_ends_the_run(
+    tmp_path: Path,
+) -> None:
+    """A check that failed because the lease went away must not be deferred."""
+
+    report = _report_with([])
+    journal = fresh_install_module._LifecycleJournal(  # pyright: ignore[reportPrivateUsage]
+        report,
+        ReportWriter(tmp_path / "runs"),
+    )
+    continue_after = fresh_install_module._continue_after_check_failure  # pyright: ignore[reportPrivateUsage]
+    deferred = fresh_install_module._DeferredCheckError  # pyright: ignore[reportPrivateUsage]
+
+    def _lease_lost() -> None:
+        raise RuntimeError("fleet lease lost")
+
+    with (
+        pytest.raises(RuntimeError, match="fleet lease lost"),
+        continue_after(report, journal, _lease_lost),
+        journal.stage("dashboard fleet journey: a"),
+    ):
+        raise deferred("dashboard journey failed for a")
 
     assert [stage.status for stage in report.lifecycle] == ["failed"]
     assert fresh_install_module._blocking_issues(report) == []  # pyright: ignore[reportPrivateUsage]

@@ -323,10 +323,14 @@ class _ContinueAfterCheckFailure(AbstractContextManager[None]):
     """Record a deferred check failure as an error issue instead of raising."""
 
     def __init__(
-        self, report: FreshInstallQualificationReport, journal: "_LifecycleJournal"
+        self,
+        report: FreshInstallQualificationReport,
+        journal: "_LifecycleJournal",
+        runtime_check: Callable[[], None],
     ) -> None:
         self._report = report
         self._journal = journal
+        self._runtime_check = runtime_check
 
     def __enter__(self) -> None:
         return None
@@ -334,6 +338,11 @@ class _ContinueAfterCheckFailure(AbstractContextManager[None]):
     def __exit__(self, exc_type: object, exc: object, _traceback: object) -> bool:
         if not isinstance(exc, _DeferredCheckError):
             return False
+        # A check can fail because the fleet or the lease failed under it: the
+        # dashboard qualifier turns its abort check into an ordinary failed
+        # outcome. Recheck before deferring, so a lost lease or a down member
+        # still ends the run instead of letting more fleet requests go out.
+        self._runtime_check()
         # An error issue alone fails the leg (see _blocking_issues), so the
         # verdict is unchanged; only the remaining checks get to run.
         self._report.issues.append(
@@ -344,11 +353,17 @@ class _ContinueAfterCheckFailure(AbstractContextManager[None]):
 
 
 def _continue_after_check_failure(
-    report: FreshInstallQualificationReport, journal: "_LifecycleJournal"
+    report: FreshInstallQualificationReport,
+    journal: "_LifecycleJournal",
+    runtime_check: Callable[[], None],
 ) -> _ContinueAfterCheckFailure:
-    """Let the remaining fleet checks run after one check fails."""
+    """Let the remaining fleet checks run after one check fails.
 
-    return _ContinueAfterCheckFailure(report, journal)
+    ``runtime_check`` runs before a failure is deferred and raises when the
+    fleet or its lease is no longer healthy; that error ends the run.
+    """
+
+    return _ContinueAfterCheckFailure(report, journal, runtime_check)
 
 
 class _StageContext(AbstractContextManager[FreshInstallLifecycleStage]):
@@ -2025,7 +2040,9 @@ class FreshInstallQualifier:
                     False if thinking_toggles.get(model_id, False) else None
                 )
                 with (
-                    _continue_after_check_failure(report, journal),
+                    _continue_after_check_failure(
+                        report, journal, check_fresh_runtime
+                    ),
                     journal.stage(f"dashboard fleet journey: {model_id}"),
                 ):
                     expectation = _browser_vision_expectation(
@@ -2052,7 +2069,9 @@ class FreshInstallQualifier:
 
                 if target.served_engine_contract is not None:
                     with (
-                        _continue_after_check_failure(report, journal),
+                        _continue_after_check_failure(
+                            report, journal, check_fresh_runtime
+                        ),
                         journal.stage(f"served engine fleet contract: {model_id}"),
                     ):
                         evidence = _qualify_served_engine_fleet(
@@ -2083,7 +2102,9 @@ class FreshInstallQualifier:
                         check_fresh_runtime()
 
                 with (
-                    _continue_after_check_failure(report, journal),
+                    _continue_after_check_failure(
+                        report, journal, check_fresh_runtime
+                    ),
                     journal.stage(f"direct fleet API parity: {model_id}"),
                 ):
                     text_outcome = qualify_direct_text(
@@ -2142,7 +2163,9 @@ class FreshInstallQualifier:
                     check_fresh_runtime()
 
             with (
-                _continue_after_check_failure(report, journal),
+                _continue_after_check_failure(
+                    report, journal, check_fresh_runtime
+                ),
                 journal.stage("dashboard release experience"),
             ):
                 experience = dashboard.qualify_experience(
@@ -2160,7 +2183,9 @@ class FreshInstallQualifier:
             temporary_models = [primary_chat_model]
             if audio_contract is not None:
                 with (
-                    _continue_after_check_failure(report, journal),
+                    _continue_after_check_failure(
+                        report, journal, check_fresh_runtime
+                    ),
                     journal.stage("dashboard audio experience"),
                 ):
                     audio_evidence = dashboard.qualify_audio(
