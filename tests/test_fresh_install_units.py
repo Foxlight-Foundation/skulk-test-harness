@@ -133,6 +133,7 @@ from skulk_test_harness.target_control import (
     _snapshot_command,  # pyright: ignore[reportPrivateUsage]
 )
 from skulk_test_harness.vision_fixture import (
+    VisionFixture,
     data_url_sha256,
     generate_vision_fixture,
 )
@@ -5783,6 +5784,48 @@ def test_dashboard_reload_can_use_text_journey_matcher() -> None:
 
     assert conversation is True
     assert attachment is None
+
+
+def test_dashboard_reload_accepts_grouped_vision_code() -> None:
+    """A saved vision answer uses the live code contract, separators included."""
+
+    qualifier = DashboardQualifier(
+        api_base_url="http://example.invalid",
+        artifact_directory=Path("unused"),
+        poll_interval_s=1,
+        model_ready_timeout_s=1,
+    )
+    fixture = VisionFixture(png=b"", code="AB12CD", color="green", shape="circle")
+    page = _StubPersistencePage(attachment_name="qualification.png")
+    page.assistant.text = "AB12 CD, green, circle"
+
+    plain, _ = qualifier._verify_conversation_persistence(  # pyright: ignore[reportPrivateUsage]
+        cast(Page, page),
+        expected_user_text="green circle",
+        expected_assistant_text=fixture.code,
+        attachment_name="qualification.png",
+    )
+    assert plain is False
+
+    conversation, attachment = qualifier._verify_conversation_persistence(  # pyright: ignore[reportPrivateUsage]
+        cast(Page, page),
+        expected_user_text="green circle",
+        expected_assistant_text=fixture.code,
+        attachment_name="qualification.png",
+        assistant_matcher=lambda text: fixture.response_match_details(text)[0],
+    )
+    assert conversation is True
+    assert attachment is True
+
+    page.assistant.text = "AB13 CD, green, circle"
+    wrong, _ = qualifier._verify_conversation_persistence(  # pyright: ignore[reportPrivateUsage]
+        cast(Page, page),
+        expected_user_text="green circle",
+        expected_assistant_text=fixture.code,
+        attachment_name="qualification.png",
+        assistant_matcher=lambda text: fixture.response_match_details(text)[0],
+    )
+    assert wrong is False
 
 
 class _StubStreamingAssistant:

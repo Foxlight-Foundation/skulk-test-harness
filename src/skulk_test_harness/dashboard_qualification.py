@@ -1270,6 +1270,11 @@ class DashboardQualifier:
             expected_user_text=fixture.prompt,
             expected_assistant_text=fixture.code,
             attachment_name=fixture_path.name,
+            # The saved answer is judged by the same code contract as the live
+            # one. A plain substring test failed "A5HC EX" after reload even
+            # though the live check had accepted it and the dashboard showed
+            # the whole conversation intact.
+            assistant_matcher=lambda text: fixture.response_match_details(text)[0],
         )
         return progress.outcome(
             passed=(
