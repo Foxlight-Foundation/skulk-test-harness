@@ -3439,7 +3439,6 @@ def test_recovery_snapshot_is_mode_600_and_contains_manifest_and_config(
     manifest = base64.b64encode(b'{"git_commit":"abc"}').decode()
     command = _snapshot_command(
         qualification_id="qualification",
-        encoded_manifest=manifest,
         config_paths=json.dumps([str(config_path)]),
         retention_days=30,
     )
@@ -3450,6 +3449,7 @@ def test_recovery_snapshot_is_mode_600_and_contains_manifest_and_config(
         check=True,
         capture_output=True,
         text=True,
+        input=manifest,
         env={**os.environ, "HOME": str(tmp_path)},
     )
     archive_path = Path(json.loads(result.stdout)["path"])
@@ -3461,6 +3461,38 @@ def test_recovery_snapshot_is_mode_600_and_contains_manifest_and_config(
             "recovery/config-0",
             "recovery/manifest.json",
         ]
+
+
+def test_recovery_snapshot_accepts_a_manifest_past_the_argument_limit(
+    tmp_path: Path,
+) -> None:
+    """A busy node's diagnostics outgrew one command-line argument (128 KB)."""
+
+    config_path = tmp_path / "skulk.yaml"
+    config_path.write_text("model_store: {}\n")
+    payload = json.dumps({"api_diagnostics": {"runners": "x" * 300_000}}).encode()
+    manifest = base64.b64encode(payload).decode()
+    assert len(manifest) > 131_072
+    command = _snapshot_command(
+        qualification_id="busy",
+        config_paths=json.dumps([str(config_path)]),
+        retention_days=30,
+    )
+
+    result = subprocess.run(
+        command,
+        shell=True,
+        check=True,
+        capture_output=True,
+        text=True,
+        input=manifest,
+        env={**os.environ, "HOME": str(tmp_path)},
+    )
+    archive_path = Path(json.loads(result.stdout)["path"])
+    with tarfile.open(archive_path) as archive:
+        stored = archive.extractfile("recovery/manifest.json")
+        assert stored is not None
+        assert stored.read() == payload
 
 
 def test_archived_config_bytes_are_atomically_restored_after_restart(
