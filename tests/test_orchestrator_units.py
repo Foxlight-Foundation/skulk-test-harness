@@ -4485,6 +4485,62 @@ def test_failed_status_probe_never_claims_the_download(
     assert report.issues[0].evidence["status_probe"]
 
 
+def test_downloaded_model_kept_while_protected_instance_serves_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A forced placement beside an operator-owned instance: teardown deletes
+    # only the harness's instance, so the weights stay while the operator's
+    # instance serves them, now and at the end-of-run sweep (with a warning).
+    monkeypatch.setattr(
+        "skulk_test_harness.orchestrator._DOWNLOAD_EVICTION_SETTLE_S", 0.0
+    )
+    operator = PlacementResult(model_id="m/Foo", instance_id="op-1", ready=True)
+    client = _StoreClient(request_status="pending", live_placements=[operator])
+    runner = _runner()
+
+    def _place(
+        place_client: _StoreClient, model_id: str, _spec: RunSpec, report: RunReport
+    ) -> PlacementResult:
+        runner._ensure_store_download(place_client, model_id, report)  # type: ignore[arg-type]
+        return PlacementResult(
+            model_id=model_id,
+            instance_id="inst-1",
+            created_by_harness=True,
+            ready=True,
+            protected_instance_ids=["op-1"],
+        )
+
+    runner._ensure_model_placed = _place  # type: ignore[method-assign,assignment]
+    spec = RunSpec(
+        model_set="m",
+        test_set="t",
+        mode="execute",
+        ensure_store_downloads=True,
+        reuse_existing_instances=False,
+        retain_instances=False,
+    )
+    report = RunReport.start("run-1", spec, [])
+    runner._run_model_lifecycle(
+        client,  # type: ignore[arg-type]
+        ModelRef(model_id="m/Foo", source="explicit"),
+        spec,
+        report,
+        HarnessTestSet(name="t", tests=[]),
+        ReportWriter(tmp_path),
+        {},
+    )
+
+    assert client.deleted == ["inst-1"]
+    assert client.evicted == []
+    assert runner._harness_downloaded_models == {"m/Foo"}
+
+    runner._evict_remaining_harness_downloads(client, spec, report)  # type: ignore[arg-type]
+    assert client.evicted == []
+    assert [(i.severity, i.evidence) for i in report.issues] == [
+        ("warning", {"instance_ids": ["op-1"]})
+    ]
+
+
 def test_node_destination_download_is_not_tracked() -> None:
     # Store-less cluster: the download lands on a node, which the store DELETE
     # cannot reach, so the harness does not claim it.

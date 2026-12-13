@@ -399,17 +399,21 @@ class HarnessRunner:
             raise
         finally:
             instance_torn_down = False
+            # Operator-owned instances teardown leaves running; the default
+            # deletion below must not pull weights out from under them.
+            protected_instance_ids: frozenset[str] = frozenset()
             if (
                 placement is not None
                 and placement.created_by_harness
                 and not spec.retain_instances
             ):
+                protected_instance_ids = frozenset(placement.protected_instance_ids)
                 instance_torn_down = self._teardown_harness_instances(
                     client,
                     model.model_id,
                     placement.instance_id,
                     report,
-                    protected_instance_ids=frozenset(placement.protected_instance_ids),
+                    protected_instance_ids=protected_instance_ids,
                 )
             elif (
                 interrupted
@@ -417,12 +421,13 @@ class HarnessRunner:
                 and preexisting_instance_ids is not None
                 and not spec.retain_instances
             ):
+                protected_instance_ids = preexisting_instance_ids
                 instance_torn_down = self._teardown_harness_instances(
                     client,
                     model.model_id,
                     None,
                     report,
-                    protected_instance_ids=preexisting_instance_ids,
+                    protected_instance_ids=protected_instance_ids,
                 )
             # Evict staged weights ONLY after the harness actually tore down the
             # instance it created (opt-in via --delete-staged-models), so test
@@ -432,11 +437,43 @@ class HarnessRunner:
             # that would pull weights from a live model.
             if spec.delete_staged_models and instance_torn_down:
                 self._evict_staged_model(client, model.model_id, report)
-            elif instance_torn_down and not retry_pending:
+            elif (
+                instance_torn_down
+                and not retry_pending
+                and not self._protected_instance_serves(
+                    client, model.model_id, protected_instance_ids
+                )
+            ):
                 # Default space hygiene: delete the model only if this run
-                # downloaded it. Same teardown gate as above, so weights are
-                # never pulled from a live or user-owned instance.
+                # downloaded it, and only once the harness's own instances are
+                # gone and no protected (operator-owned) instance serves it.
+                # Otherwise the model stays tracked and the end-of-run sweep
+                # decides, keeping it with a warning if it is still served.
                 self._evict_harness_download(client, model.model_id, spec, report)
+
+    def _protected_instance_serves(
+        self,
+        client: SkulkClient,
+        model_id: str,
+        protected_instance_ids: frozenset[str],
+    ) -> bool:
+        """Whether an instance teardown left alone still serves ``model_id``.
+
+        Teardown deletes every non-protected instance for the model, so after
+        it only protected (operator-owned) instances can legitimately remain;
+        the harness's own just-deleted instances may linger in state briefly
+        and are not counted. A failed lookup counts as serving, so the model
+        is left to the end-of-run sweep rather than deleted blind.
+        """
+        if not protected_instance_ids:
+            return False
+        try:
+            live = client.find_placements_for_model(model_id)
+        except Exception:  # noqa: BLE001 - defer the decision to the sweep
+            return True
+        return any(
+            placement.instance_id in protected_instance_ids for placement in live
+        )
 
     def _evict_staged_model(
         self, client: SkulkClient, model_id: str, report: RunReport
