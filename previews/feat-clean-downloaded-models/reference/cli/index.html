@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.10.1">
 <title data-rh="true">CLI Reference | Skulk Test Harness</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="https://foxlight-foundation.github.io/skulk-test-harness/previews/feat-clean-downloaded-models/reference/cli"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="CLI Reference | Skulk Test Harness"><meta data-rh="true" name="description" content="Run commands with:"><meta data-rh="true" property="og:description" content="Run commands with:"><link data-rh="true" rel="icon" href="/skulk-test-harness/previews/feat-clean-downloaded-models/img/skulk-logo.svg"><link data-rh="true" rel="canonical" href="https://foxlight-foundation.github.io/skulk-test-harness/previews/feat-clean-downloaded-models/reference/cli"><link data-rh="true" rel="alternate" href="https://foxlight-foundation.github.io/skulk-test-harness/previews/feat-clean-downloaded-models/reference/cli" hreflang="en"><link data-rh="true" rel="alternate" href="https://foxlight-foundation.github.io/skulk-test-harness/previews/feat-clean-downloaded-models/reference/cli" hreflang="x-default"><script data-rh="true" type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"CLI Reference","item":"https://foxlight-foundation.github.io/skulk-test-harness/previews/feat-clean-downloaded-models/reference/cli"}]}</script><link rel="stylesheet" href="/skulk-test-harness/previews/feat-clean-downloaded-models/assets/css/styles.9fe42a7d.css">
-<script src="/skulk-test-harness/previews/feat-clean-downloaded-models/assets/js/runtime~main.f58c84c0.js" defer="defer"></script>
+<script src="/skulk-test-harness/previews/feat-clean-downloaded-models/assets/js/runtime~main.5580fc1c.js" defer="defer"></script>
 <script src="/skulk-test-harness/previews/feat-clean-downloaded-models/assets/js/main.5cb9d93d.js" defer="defer"></script>
 </head>
 <body>
@@ -59,7 +59,9 @@ when it asked for them. Once a model&#x27;s instance is torn down
 the store, so a long battery frees the disk it uses as it goes. Models placed
 only as a test&#x27;s helper (for example a chat or speech model in a chain test),
 and models that never got an instance, are deleted at the end of the run.
-Models already in the store before the run are never deleted this way. Each
+Models already in the store before the run are never deleted this way, and
+neither is a model whose prior download state the harness could not read (the
+report records a warning instead). Each
 deletion is recorded as an <code>info</code> issue in the report, and a failed deletion
 as a warning. <code>--keep-downloaded-models</code> turns this off;
 <code>--delete-staged-models</code> still deletes every model a run used, whether or not
