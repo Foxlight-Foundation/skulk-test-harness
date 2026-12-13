@@ -4285,6 +4285,287 @@ def test_eviction_skipped_when_placement_never_appears(tmp_path: Path) -> None:
     assert client.evicted == []
 
 
+# --- default deletion of models the run itself downloaded ------------------
+
+
+class _StoreClient(_FakeClient):
+    """Fake store that reports a model as absent, in flight, or already present."""
+
+    def __init__(
+        self,
+        *,
+        prior_status: str = "not_found",
+        request_status: str = "pending",
+        destination: str = "store",
+        delete_error: Exception | None = None,
+        live_placements: list[PlacementResult] | None = None,
+    ) -> None:
+        super().__init__(live_placements=live_placements)
+        self._prior_status = prior_status
+        self._request_status = request_status
+        self._destination = destination
+        self._delete_error = delete_error
+        self._requested = False
+        self.download_requests: list[str] = []
+
+    def get_store_download_status(self, model_id: str) -> dict[str, object]:
+        del model_id
+        # Before the request the store reports its prior state; afterwards the
+        # transfer this request started (or the model it already had) is done.
+        return {"status": "complete" if self._requested else self._prior_status}
+
+    def request_store_download(self, model_id: str) -> dict[str, object]:
+        self._requested = True
+        self.download_requests.append(model_id)
+        return {
+            "model_id": model_id,
+            "status": self._request_status,
+            "destination": self._destination,
+        }
+
+    def delete_store_model(
+        self, model_id: str, *, timeout_s: float | None = None
+    ) -> None:
+        del timeout_s
+        self.evicted.append(model_id)
+        if self._delete_error is not None:
+            raise self._delete_error
+
+
+def _run_downloading_lifecycle(
+    client: _StoreClient,
+    tmp_path: Path,
+    *,
+    keep_downloaded_models: bool = False,
+    delete_staged_models: bool = False,
+    retain_instances: bool = False,
+) -> tuple[HarnessRunner, RunReport]:
+    """Drive one model lifecycle whose placement first ensures the store download."""
+
+    runner = _runner()
+
+    def _place(
+        place_client: _StoreClient, model_id: str, _spec: RunSpec, report: RunReport
+    ) -> PlacementResult:
+        runner._ensure_store_download(place_client, model_id, report)  # type: ignore[arg-type]
+        return PlacementResult(
+            model_id=model_id,
+            instance_id="inst-1",
+            created_by_harness=True,
+            ready=True,
+        )
+
+    runner._ensure_model_placed = _place  # type: ignore[method-assign,assignment]
+    spec = RunSpec(
+        model_set="m",
+        test_set="t",
+        mode="execute",
+        ensure_store_downloads=True,
+        retain_instances=retain_instances,
+        delete_staged_models=delete_staged_models,
+        keep_downloaded_models=keep_downloaded_models,
+    )
+    report = RunReport.start("run-1", spec, [])
+    runner._run_model_lifecycle(
+        client,  # type: ignore[arg-type]
+        ModelRef(model_id="m/Foo", source="explicit"),
+        spec,
+        report,
+        HarnessTestSet(name="t", tests=[]),
+        ReportWriter(tmp_path),
+        {},
+    )
+    return runner, report
+
+
+def test_model_already_in_store_is_never_deleted(tmp_path: Path) -> None:
+    # The store answers "complete": the model was there before this run, so an
+    # operator may rely on it. Teardown happens; the model stays.
+    client = _StoreClient(prior_status="complete", request_status="complete")
+    runner, report = _run_downloading_lifecycle(client, tmp_path)
+    runner._evict_remaining_harness_downloads(client, report.spec, report)  # type: ignore[arg-type]
+
+    assert client.deleted == ["inst-1"]
+    assert client.evicted == []
+
+
+def test_model_downloading_before_the_run_is_never_deleted(tmp_path: Path) -> None:
+    # Someone else's transfer was already under way; the harness only joined it.
+    client = _StoreClient(prior_status="downloading", request_status="downloading")
+    runner, report = _run_downloading_lifecycle(client, tmp_path)
+    runner._evict_remaining_harness_downloads(client, report.spec, report)  # type: ignore[arg-type]
+
+    assert client.deleted == ["inst-1"]
+    assert client.evicted == []
+
+
+def test_model_the_run_downloaded_is_deleted_after_teardown(tmp_path: Path) -> None:
+    client = _StoreClient(prior_status="not_found", request_status="pending")
+    runner, report = _run_downloading_lifecycle(client, tmp_path)
+
+    assert client.deleted == ["inst-1"]
+    assert client.evicted == ["m/Foo"]
+    assert [(i.severity, i.model_id) for i in report.issues] == [("info", "m/Foo")]
+    # Deleted once: the end-of-run sweep has nothing left to do.
+    runner._evict_remaining_harness_downloads(client, report.spec, report)  # type: ignore[arg-type]
+    assert client.evicted == ["m/Foo"]
+
+
+def test_keep_downloaded_models_opts_out(tmp_path: Path) -> None:
+    client = _StoreClient(prior_status="not_found", request_status="pending")
+    runner, report = _run_downloading_lifecycle(
+        client, tmp_path, keep_downloaded_models=True
+    )
+    runner._evict_remaining_harness_downloads(client, report.spec, report)  # type: ignore[arg-type]
+
+    assert client.deleted == ["inst-1"]
+    assert client.evicted == []
+    assert report.issues == []
+
+
+def test_downloaded_model_kept_while_its_instance_is_retained(tmp_path: Path) -> None:
+    # Without --delete-created-instances the instance keeps running, so its
+    # weights stay, at teardown and at the end-of-run sweep alike.
+    live = PlacementResult(model_id="m/Foo", instance_id="inst-1", ready=True)
+    client = _StoreClient(request_status="pending", live_placements=[live])
+    runner, report = _run_downloading_lifecycle(
+        client, tmp_path, retain_instances=True
+    )
+    runner._evict_remaining_harness_downloads(client, report.spec, report)  # type: ignore[arg-type]
+
+    assert client.deleted == []
+    assert client.evicted == []
+    assert report.issues == []
+
+
+def test_failed_deletion_is_a_warning_not_a_crash(tmp_path: Path) -> None:
+    client = _StoreClient(
+        request_status="pending",
+        delete_error=SkulkApiError("DELETE", "/store/models/m/Foo", 500, "busy"),
+    )
+    runner, report = _run_downloading_lifecycle(client, tmp_path)
+
+    assert client.evicted == ["m/Foo"]
+    assert [(i.severity, i.message) for i in report.issues] == [
+        ("warning", "Failed to delete harness-downloaded model from store")
+    ]
+    assert "busy" in str(report.issues[0].evidence["error"])
+    # Not retried by the sweep: one warning per model, never a crash.
+    runner._evict_remaining_harness_downloads(client, report.spec, report)  # type: ignore[arg-type]
+    assert client.evicted == ["m/Foo"]
+
+
+def test_node_destination_download_is_not_tracked() -> None:
+    # Store-less cluster: the download lands on a node, which the store DELETE
+    # cannot reach, so the harness does not claim it.
+    client = _StoreClient(request_status="downloading", destination="node")
+    runner = _runner()
+    report = _report()
+    runner._ensure_store_download(client, "m/Foo", report)  # type: ignore[arg-type]
+
+    assert runner._harness_downloaded_models == set()
+
+
+def test_delete_staged_models_still_deletes_preexisting_models(tmp_path: Path) -> None:
+    client = _StoreClient(prior_status="complete", request_status="complete")
+    _runner_unused, report = _run_downloading_lifecycle(
+        client, tmp_path, delete_staged_models=True
+    )
+
+    assert client.evicted == ["m/Foo"]
+    assert report.issues == []
+
+
+def test_sweep_deletes_downloaded_model_that_never_placed() -> None:
+    # Placement refused even on the deferred retry: no instance ever existed,
+    # so the end-of-run sweep frees the weights the run downloaded.
+    client = _StoreClient(request_status="pending")
+    runner = _runner()
+    report = _report()
+    runner._ensure_store_download(client, "m/Big", report)  # type: ignore[arg-type]
+    runner._evict_remaining_harness_downloads(client, report.spec, report)  # type: ignore[arg-type]
+
+    assert client.evicted == ["m/Big"]
+    assert [(i.severity, i.model_id) for i in report.issues] == [("info", "m/Big")]
+
+
+def test_sweep_keeps_downloaded_model_still_served_after_settle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "skulk_test_harness.orchestrator._DOWNLOAD_EVICTION_SETTLE_S", 0.0
+    )
+    live = PlacementResult(model_id="m/Foo", instance_id="inst-9", ready=True)
+    client = _StoreClient(request_status="pending", live_placements=[live])
+    runner = _runner()
+    spec = RunSpec(
+        model_set="m", test_set="t", mode="execute", retain_instances=False
+    )
+    report = RunReport.start("run-1", spec, [])
+    runner._ensure_store_download(client, "m/Foo", report)  # type: ignore[arg-type]
+    runner._evict_remaining_harness_downloads(client, spec, report)  # type: ignore[arg-type]
+
+    assert client.evicted == []
+    assert [(i.severity, i.evidence) for i in report.issues] == [
+        ("warning", {"instance_ids": ["inst-9"]})
+    ]
+
+
+def test_deferred_attempt_keeps_downloaded_model_for_its_retry(tmp_path: Path) -> None:
+    # A retryable not-ready placement is torn down and deferred; deleting the
+    # weights now would only force the retry to download them again.
+    class _LateInstanceClient(_StoreClient):
+        """No instance before placement; a stray one shows up for teardown."""
+
+        def __init__(self) -> None:
+            super().__init__(request_status="pending")
+            self._lookups = 0
+
+        def find_placements_for_model(self, model_id: str) -> list[PlacementResult]:
+            self._lookups += 1
+            if self._lookups == 1:
+                return []
+            return [PlacementResult(model_id=model_id, instance_id="inst-2")]
+
+    client = _LateInstanceClient()
+    runner = _runner()
+
+    def _place(
+        place_client: _StoreClient, model_id: str, _spec: RunSpec, report: RunReport
+    ) -> PlacementResult:
+        runner._ensure_store_download(place_client, model_id, report)  # type: ignore[arg-type]
+        return PlacementResult(
+            model_id=model_id,
+            created_by_harness=True,
+            ready=False,
+            unavailable_reason="never_appeared",
+        )
+
+    runner._ensure_model_placed = _place  # type: ignore[method-assign,assignment]
+    spec = RunSpec(
+        model_set="m",
+        test_set="t",
+        mode="execute",
+        ensure_store_downloads=True,
+        retain_instances=False,
+    )
+    report = RunReport.start("run-1", spec, [])
+    placed = runner._run_model_lifecycle(
+        client,  # type: ignore[arg-type]
+        ModelRef(model_id="m/Foo", source="explicit"),
+        spec,
+        report,
+        HarnessTestSet(name="t", tests=[]),
+        ReportWriter(tmp_path),
+        {},
+    )
+
+    assert placed is False
+    assert client.deleted == ["inst-2"]
+    assert client.evicted == []
+    assert runner._harness_downloaded_models == {"m/Foo"}
+
+
 def test_resolve_model_set_explicit_list_never_touches_store() -> None:
     """Explicit models: lists must resolve on store-less nodes (issue #47).
 

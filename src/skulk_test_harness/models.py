@@ -1659,6 +1659,13 @@ class RunSpec(HarnessBaseModel):
     """Evict each model's staged weights from the store after its run (after
     instance teardown). Off by default so normal runs keep the store warm; set
     for benchmark batteries so test models do not accumulate on disk."""
+    keep_downloaded_models: bool = False
+    """Keep models this run downloaded into the store. Off by default: with
+    ``ensure_store_downloads`` the harness remembers which models were not
+    already in the store (or downloading) when it requested them, and deletes
+    exactly those after their instances are torn down, so a battery frees the
+    space it used as it goes. Models already in the store before the run are
+    never deleted by this path."""
     run_name: str | None = None
 
 

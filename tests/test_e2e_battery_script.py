@@ -61,6 +61,81 @@ def test_e2e_battery_stops_when_a_cell_is_interrupted(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "script_name", ["run_e2e_battery.sh", "run_e2e_battery_fresh_fleet.sh"]
+)
+@pytest.mark.parametrize(
+    ("environment_overrides", "present", "absent"),
+    [
+        # Default: the harness deletes only what each cell downloaded.
+        ({}, [], ["--delete-staged-models", "--keep-downloaded-models"]),
+        (
+            {"SKULK_E2E_KEEP_DOWNLOADED_MODELS": "1"},
+            ["--keep-downloaded-models"],
+            ["--delete-staged-models"],
+        ),
+        (
+            {"SKULK_E2E_DELETE_STAGED_MODELS": "1"},
+            ["--delete-staged-models"],
+            ["--keep-downloaded-models"],
+        ),
+    ],
+)
+def test_e2e_battery_maps_store_cleanup_environment(
+    tmp_path: Path,
+    script_name: str,
+    environment_overrides: dict[str, str],
+    present: list[str],
+    absent: list[str],
+) -> None:
+    """Each battery cell passes the store-cleanup flag its environment selects."""
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    calls_path = tmp_path / "uv-calls.txt"
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$2\" = \"skulk-harness\" ] && [ \"$3\" = \"doctor\" ]; then\n"
+        "  exit 0\n"
+        "fi\n"
+        "echo \"$*\" >> \"$FAKE_UV_CALLS\"\n"
+        "exit 130\n"
+    )
+    fake_uv.chmod(0o755)
+    repo_root = Path(__file__).resolve().parents[1]
+    environment = os.environ.copy()
+    for name in ("SKULK_E2E_DELETE_STAGED_MODELS", "SKULK_E2E_KEEP_DOWNLOADED_MODELS"):
+        environment.pop(name, None)
+    environment.update(
+        {
+            "FAKE_UV_CALLS": str(calls_path),
+            "PATH": f"{fake_bin}{os.pathsep}{environment['PATH']}",
+            "SKULK_E2E_BATTERY_LOG": str(tmp_path / "e2e-battery.log"),
+            "SKULK_PUBLISH_RESULTS": "0",
+            **environment_overrides,
+        }
+    )
+
+    subprocess.run(
+        ["bash", f"examples/foxlight/{script_name}"],
+        cwd=repo_root,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    first_cell = shlex.split(calls_path.read_text().splitlines()[0])
+    assert "--ensure-store-downloads" in first_cell
+    assert "--delete-created-instances" in first_cell
+    for flag in present:
+        assert flag in first_cell
+    for flag in absent:
+        assert flag not in first_cell
+
+
+@pytest.mark.parametrize(
     "script_name",
     ["run_e2e_battery.sh", "run_concurrency_battery.sh"],
 )

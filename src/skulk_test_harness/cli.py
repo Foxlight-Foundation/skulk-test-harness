@@ -1060,6 +1060,16 @@ def run(
             "(benchmark hygiene; off by default to keep the store warm).",
         ),
     ] = False,
+    keep_downloaded_models: Annotated[
+        bool,
+        typer.Option(
+            "--keep-downloaded-models",
+            help="Keep models this run downloaded into the store. By default, "
+            "with --ensure-store-downloads, the harness deletes exactly the "
+            "models it caused to be downloaded once their instances are torn "
+            "down; models already in the store are never deleted.",
+        ),
+    ] = False,
     sharding: Annotated[
         str,
         typer.Option(help="Exact placement sharding contract: Pipeline or Tensor."),
@@ -1132,6 +1142,7 @@ def run(
         ensure_store_downloads=ensure_store_downloads,
         retain_instances=retain_instances,
         delete_staged_models=delete_staged_models,
+        keep_downloaded_models=keep_downloaded_models,
         placement=PlacementPolicy(
             # An executed qualification must fail when the requested shape is
             # unavailable. Falling back here can produce internally consistent
