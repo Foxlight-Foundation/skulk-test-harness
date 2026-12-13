@@ -5743,7 +5743,10 @@ def _catalog_entry_supports_realtime_audio(model: dict[str, object]) -> bool:
 
 
 def _model_id_from_catalog_entry(model: dict[str, object]) -> str:
-    for key in ("model_id", "hugging_face_id", "id", "name"):
+    # The card ID comes before ``hugging_face_id``: for an alias card (an
+    # audio.cpp speech card, a signed bundle) ``hugging_face_id`` is the byte
+    # origin repository, which Skulk does not accept as a model ID.
+    for key in ("model_id", "id", "hugging_face_id", "name"):
         value = model.get(key)
         if isinstance(value, str) and value:
             return value
