@@ -84,6 +84,12 @@ _OWNER_TOPOLOGY_SETTLE_DELAY_S = 2.0
 _DOWNLOAD_EVICTION_SETTLE_S = 30.0
 # Store download states that mean a transfer is already under way.
 _STORE_TRANSFER_IN_PROGRESS = frozenset({"pending", "downloading"})
+# Prior store states that prove no transfer was running before the harness
+# asked. Any other answer (an error, an unknown state, an unreachable store)
+# leaves ownership unknown, and the harness then never claims the download.
+_STORE_NO_TRANSFER_RUNNING = frozenset(
+    {"not_found", "complete", "completed", "failed", "cancelled"}
+)
 
 
 class _SpeechGenerationKwargs(TypedDict):
@@ -1201,17 +1207,23 @@ class HarnessRunner:
         model, so only a request that starts a transfer counts. A transfer
         that was already pending or downloading before the request (an
         operator's own download, which the request merely joins) does not.
+        If the status probe fails or answers with a state that does not prove
+        no transfer was running, ownership is unknown: the model is never
+        claimed (so never deleted by default) and the report says why.
         """
-        already_transferring = False
+        # Claim only on a conclusive "nothing was running" answer; a probe
+        # error must not let the harness adopt an operator's transfer.
+        no_prior_transfer = False
+        probe_problem = ""
         try:
-            prior = client.get_store_download_status(model_id) or {}
-            already_transferring = (
-                _store_status_text(prior) in _STORE_TRANSFER_IN_PROGRESS
+            prior_status = _store_status_text(
+                client.get_store_download_status(model_id) or {}
             )
-        except Exception:  # noqa: BLE001 - ownership probe is best-effort
-            # Unknown prior state: the request below decides on its own, and an
-            # answer of "complete" still protects a model already in the store.
-            already_transferring = False
+            no_prior_transfer = prior_status in _STORE_NO_TRANSFER_RUNNING
+            if not no_prior_transfer and prior_status not in _STORE_TRANSFER_IN_PROGRESS:
+                probe_problem = f"inconclusive status {prior_status or '(empty)'!r}"
+        except Exception as exc:  # noqa: BLE001 - ownership probe is best-effort
+            probe_problem = f"{type(exc).__name__}: {exc}"
         try:
             response = client.request_store_download(model_id) or {}
         except (SkulkApiError, httpx.HTTPError) as exc:
@@ -1224,14 +1236,26 @@ class HarnessRunner:
                 )
             )
             return
-        if (
-            not already_transferring
-            and _store_status_text(response) in _STORE_TRANSFER_IN_PROGRESS
+        started_store_transfer = (
+            _store_status_text(response) in _STORE_TRANSFER_IN_PROGRESS
             # Without a store the download lands on the answering node, which
             # DELETE /store/models cannot reach; leave those alone.
             and response.get("destination", "store") == "store"
-        ):
+        )
+        if started_store_transfer and no_prior_transfer:
             self._harness_downloaded_models.add(model_id)
+        elif started_store_transfer and probe_problem:
+            report.issues.append(
+                Issue(
+                    severity="warning",
+                    model_id=model_id,
+                    message=(
+                        "Could not tell whether this run started the model's "
+                        "store download; keeping it in the store after the run"
+                    ),
+                    evidence={"status_probe": probe_problem},
+                )
+            )
         deadline = time.monotonic() + self.config.store_download_timeout_s
         while time.monotonic() < deadline:
             try:

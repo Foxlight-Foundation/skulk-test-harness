@@ -127,7 +127,9 @@ when it asked for them. Once a model's instance is torn down
 the store, so a long battery frees the disk it uses as it goes. Models placed
 only as a test's helper (for example a chat or speech model in a chain test),
 and models that never got an instance, are deleted at the end of the run.
-Models already in the store before the run are never deleted this way. Each
+Models already in the store before the run are never deleted this way, and
+neither is a model whose prior download state the harness could not read (the
+report records a warning instead). Each
 deletion is recorded as an `info` issue in the report, and a failed deletion
 as a warning. `--keep-downloaded-models` turns this off;
 `--delete-staged-models` still deletes every model a run used, whether or not

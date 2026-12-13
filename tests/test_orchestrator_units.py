@@ -4455,6 +4455,36 @@ def test_failed_deletion_is_a_warning_not_a_crash(tmp_path: Path) -> None:
     assert client.evicted == ["m/Foo"]
 
 
+@pytest.mark.parametrize(
+    "probe_failure",
+    [httpx.ReadTimeout("timed out"), {"status": "error", "error": "unreachable"}],
+)
+def test_failed_status_probe_never_claims_the_download(
+    tmp_path: Path, probe_failure: Exception | dict[str, object]
+) -> None:
+    # The pre-request probe fails or is inconclusive, so an operator's
+    # in-flight transfer cannot be ruled out: the model is kept, with a warning.
+    class _ProbeFailsClient(_StoreClient):
+        def get_store_download_status(self, model_id: str) -> dict[str, object]:
+            if self._requested:
+                return super().get_store_download_status(model_id)
+            if isinstance(probe_failure, Exception):
+                raise probe_failure
+            return probe_failure
+
+    client = _ProbeFailsClient(request_status="pending")
+    runner, report = _run_downloading_lifecycle(client, tmp_path)
+    runner._evict_remaining_harness_downloads(client, report.spec, report)  # type: ignore[arg-type]
+
+    assert client.deleted == ["inst-1"]
+    assert client.evicted == []
+    assert runner._harness_downloaded_models == set()
+    assert [(i.severity, i.model_id) for i in report.issues] == [
+        ("warning", "m/Foo")
+    ]
+    assert report.issues[0].evidence["status_probe"]
+
+
 def test_node_destination_download_is_not_tracked() -> None:
     # Store-less cluster: the download lands on a node, which the store DELETE
     # cannot reach, so the harness does not claim it.
