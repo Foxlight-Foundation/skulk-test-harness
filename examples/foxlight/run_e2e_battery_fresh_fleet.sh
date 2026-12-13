@@ -40,8 +40,14 @@ battery_rc=0
 cell() {
   local mset="$1" tset="$2" extra="${3:-}"
   local cleanup=""
+  # By default each cell deletes the models it downloaded into the store once
+  # their instances are torn down, so the battery frees disk as it goes; models
+  # already in the store are kept. SKULK_E2E_DELETE_STAGED_MODELS=1 also deletes
+  # those; SKULK_E2E_KEEP_DOWNLOADED_MODELS=1 keeps everything this run fetched.
   if [ "${SKULK_E2E_DELETE_STAGED_MODELS:-0}" = "1" ]; then
     cleanup="--delete-staged-models"
+  elif [ "${SKULK_E2E_KEEP_DOWNLOADED_MODELS:-0}" = "1" ]; then
+    cleanup="--keep-downloaded-models"
   fi
   say "==== CELL  model-set=$mset  test-set=$tset  START ===="
   # shellcheck disable=SC2086 -- cleanup/extra are intentional optional flag lists

@@ -29,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `run --ensure-store-downloads` now deletes, after teardown, exactly the models
+  the run downloaded into the store, so a battery no longer fills a fresh
+  store's disk partway through. Models already in the store (or already
+  downloading) before the run are never deleted. Deletions appear in the report
+  as `info` issues and failures as warnings. `--keep-downloaded-models` keeps
+  them; the E2E battery scripts map `SKULK_E2E_KEEP_DOWNLOADED_MODELS=1` to it.
+  A model used by several battery cells is downloaded again by each later cell.
+
 - The Foxlight fresh-install example expects the dashboard's `skulk` voice:
   Skulk 2.0 speech cards default to that English-preferring signature voice,
   so automatic selection chooses it for English text instead of `angus`.

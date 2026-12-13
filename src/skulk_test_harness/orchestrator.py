@@ -77,6 +77,19 @@ _ConcurrentRecord = tuple[ChatExecution | None, str | None, float, float]
 # are settling, but a persistent topology gap still needs to fail loudly.
 _OWNER_TOPOLOGY_SETTLE_ATTEMPTS = 6
 _OWNER_TOPOLOGY_SETTLE_DELAY_S = 2.0
+# How long the end-of-run sweep waits for a just-deleted instance to leave
+# cluster state before it gives up on deleting a model the harness downloaded.
+# Instance deletion is asynchronous, so a secondary model torn down moments
+# earlier can still be listed for a few seconds.
+_DOWNLOAD_EVICTION_SETTLE_S = 30.0
+# Store download states that mean a transfer is already under way.
+_STORE_TRANSFER_IN_PROGRESS = frozenset({"pending", "downloading"})
+# Prior store states that prove no transfer was running before the harness
+# asked. Any other answer (an error, an unknown state, an unreachable store)
+# leaves ownership unknown, and the harness then never claims the download.
+_STORE_NO_TRANSFER_RUNNING = frozenset(
+    {"not_found", "complete", "completed", "failed", "cancelled"}
+)
 
 
 class _SpeechGenerationKwargs(TypedDict):
@@ -102,6 +115,12 @@ class HarnessRunner:
         self.config = config
         self.model_sets = model_sets
         self.test_sets = test_sets
+        # Models this run caused to be downloaded into the store: they were
+        # neither complete nor already downloading there when
+        # ``_ensure_store_download`` asked for them. Only these are deleted by
+        # default after their instances are torn down, so a battery frees the
+        # space it used without touching models operators already had.
+        self._harness_downloaded_models: set[str] = set()
 
     def plan(self, spec: RunSpec) -> RunReport:
         """Build a report describing what would run."""
@@ -167,6 +186,7 @@ class HarnessRunner:
     def execute(self, spec: RunSpec) -> RunReport:
         """Execute a full harness run."""
 
+        self._harness_downloaded_models = set()
         with self._client() as client:
             models = self.resolve_model_set(spec.model_set, client)
             report = RunReport.start(_run_id(spec), spec, models)
@@ -211,6 +231,11 @@ class HarnessRunner:
                 )
                 if placed_after_retry:
                     _clear_deferred_placement_issues(report, model.model_id)
+            # Models the harness downloaded but has not deleted yet: secondary
+            # models a test placed beside the primary one (deleted here, after
+            # their last use in this run) and models that never got an
+            # instance (a placement refused even on the deferred retry).
+            self._evict_remaining_harness_downloads(client, spec, report)
             fingerprint, fp_issues = gather_fingerprint(
                 client,
                 spec,
@@ -251,6 +276,9 @@ class HarnessRunner:
         """
         placement = None
         interrupted = False
+        # True when this attempt ends in a deferral the caller will retry; the
+        # model's downloaded weights are then kept for that retry.
+        retry_pending = False
         preexisting_instance_ids: frozenset[str] | None = None
         try:
             # Capture the ownership boundary before placement begins. If a
@@ -276,6 +304,7 @@ class HarnessRunner:
                         )
                     )
                     writer.write(report)
+                retry_pending = not deferred_retry
                 return False
             if not placement.ready:
                 # NEVER silent: an instance that was placed but did not become
@@ -304,6 +333,7 @@ class HarnessRunner:
                     )
                 )
                 writer.write(report)
+                retry_pending = retryable and not deferred_retry
                 return not retryable
             report.placements.append(placement)
             # Dashboard parity: when the model exposes a thinking toggle and the
@@ -369,17 +399,21 @@ class HarnessRunner:
             raise
         finally:
             instance_torn_down = False
+            # Operator-owned instances teardown leaves running; the default
+            # deletion below must not pull weights out from under them.
+            protected_instance_ids: frozenset[str] = frozenset()
             if (
                 placement is not None
                 and placement.created_by_harness
                 and not spec.retain_instances
             ):
+                protected_instance_ids = frozenset(placement.protected_instance_ids)
                 instance_torn_down = self._teardown_harness_instances(
                     client,
                     model.model_id,
                     placement.instance_id,
                     report,
-                    protected_instance_ids=frozenset(placement.protected_instance_ids),
+                    protected_instance_ids=protected_instance_ids,
                 )
             elif (
                 interrupted
@@ -387,12 +421,13 @@ class HarnessRunner:
                 and preexisting_instance_ids is not None
                 and not spec.retain_instances
             ):
+                protected_instance_ids = preexisting_instance_ids
                 instance_torn_down = self._teardown_harness_instances(
                     client,
                     model.model_id,
                     None,
                     report,
-                    protected_instance_ids=preexisting_instance_ids,
+                    protected_instance_ids=protected_instance_ids,
                 )
             # Evict staged weights ONLY after the harness actually tore down the
             # instance it created (opt-in via --delete-staged-models), so test
@@ -402,6 +437,43 @@ class HarnessRunner:
             # that would pull weights from a live model.
             if spec.delete_staged_models and instance_torn_down:
                 self._evict_staged_model(client, model.model_id, report)
+            elif (
+                instance_torn_down
+                and not retry_pending
+                and not self._protected_instance_serves(
+                    client, model.model_id, protected_instance_ids
+                )
+            ):
+                # Default space hygiene: delete the model only if this run
+                # downloaded it, and only once the harness's own instances are
+                # gone and no protected (operator-owned) instance serves it.
+                # Otherwise the model stays tracked and the end-of-run sweep
+                # decides, keeping it with a warning if it is still served.
+                self._evict_harness_download(client, model.model_id, spec, report)
+
+    def _protected_instance_serves(
+        self,
+        client: SkulkClient,
+        model_id: str,
+        protected_instance_ids: frozenset[str],
+    ) -> bool:
+        """Whether an instance teardown left alone still serves ``model_id``.
+
+        Teardown deletes every non-protected instance for the model, so after
+        it only protected (operator-owned) instances can legitimately remain;
+        the harness's own just-deleted instances may linger in state briefly
+        and are not counted. A failed lookup counts as serving, so the model
+        is left to the end-of-run sweep rather than deleted blind.
+        """
+        if not protected_instance_ids:
+            return False
+        try:
+            live = client.find_placements_for_model(model_id)
+        except Exception:  # noqa: BLE001 - defer the decision to the sweep
+            return True
+        return any(
+            placement.instance_id in protected_instance_ids for placement in live
+        )
 
     def _evict_staged_model(
         self, client: SkulkClient, model_id: str, report: RunReport
@@ -410,6 +482,124 @@ class HarnessRunner:
 
         A 404 is benign (already absent). Other failures are recorded as warnings
         and never abort the run; the next cell still proceeds.
+        """
+        # Whatever the outcome, the explicit eviction has handled this model;
+        # the end-of-run sweep must not delete (or report) it a second time.
+        self._harness_downloaded_models.discard(model_id)
+        self._delete_store_model(
+            client,
+            model_id,
+            report,
+            failure_message="Failed to evict staged model from store",
+        )
+
+    def _evict_harness_download(
+        self,
+        client: SkulkClient,
+        model_id: str,
+        spec: RunSpec,
+        report: RunReport,
+    ) -> None:
+        """Delete ``model_id`` from the store if, and only if, this run downloaded it.
+
+        Models that were already complete (or already downloading) in the store
+        when the harness asked for them are never tracked and so never deleted
+        here. ``spec.keep_downloaded_models`` turns the deletion off. A
+        successful deletion is recorded as an ``info`` issue so the report shows
+        why a later run had to download the model again; a failure is a
+        warning and never aborts the run.
+        """
+        if spec.keep_downloaded_models or model_id not in self._harness_downloaded_models:
+            return
+        self._harness_downloaded_models.discard(model_id)
+        deleted = self._delete_store_model(
+            client,
+            model_id,
+            report,
+            failure_message="Failed to delete harness-downloaded model from store",
+        )
+        if deleted:
+            report.issues.append(
+                Issue(
+                    severity="info",
+                    model_id=model_id,
+                    message=(
+                        "Deleted model this run downloaded from the store "
+                        "(pass --keep-downloaded-models to keep it)"
+                    ),
+                )
+            )
+
+    def _evict_remaining_harness_downloads(
+        self, client: SkulkClient, spec: RunSpec, report: RunReport
+    ) -> None:
+        """End-of-run sweep over models this run downloaded and has not deleted.
+
+        Each model is deleted only once no instance serves it, waiting up to
+        ``_DOWNLOAD_EVICTION_SETTLE_S`` for an instance the harness just deleted
+        to leave cluster state. A model that is still served is kept: silently
+        when the run retains its instances (``retain_instances``), otherwise
+        with a warning naming why.
+        """
+        if spec.keep_downloaded_models:
+            return
+        for model_id in sorted(self._harness_downloaded_models):
+            deadline = time.monotonic() + (
+                0.0 if spec.retain_instances else _DOWNLOAD_EVICTION_SETTLE_S
+            )
+            while True:
+                try:
+                    serving = [
+                        placement.instance_id or ""
+                        for placement in client.find_placements_for_model(model_id)
+                    ]
+                except Exception as exc:  # noqa: BLE001 - sweep is best-effort
+                    self._harness_downloaded_models.discard(model_id)
+                    report.issues.append(
+                        Issue(
+                            severity="warning",
+                            model_id=model_id,
+                            message=(
+                                "Kept harness-downloaded model in the store: "
+                                "could not confirm no instance serves it"
+                            ),
+                            evidence={"error": str(exc)},
+                        )
+                    )
+                    break
+                if not serving:
+                    self._evict_harness_download(client, model_id, spec, report)
+                    break
+                if time.monotonic() >= deadline:
+                    self._harness_downloaded_models.discard(model_id)
+                    if not spec.retain_instances:
+                        report.issues.append(
+                            Issue(
+                                severity="warning",
+                                model_id=model_id,
+                                message=(
+                                    "Kept harness-downloaded model in the store: "
+                                    "an instance still serves it"
+                                ),
+                                evidence={"instance_ids": serving},
+                            )
+                        )
+                    break
+                time.sleep(self.config.poll_interval_s)
+
+    def _delete_store_model(
+        self,
+        client: SkulkClient,
+        model_id: str,
+        report: RunReport,
+        *,
+        failure_message: str,
+    ) -> bool:
+        """Best-effort ``DELETE /store/models/{id}``; returns whether it deleted.
+
+        A 404 means the model is already absent: benign, nothing recorded,
+        returns ``False``. Any other failure is recorded as a warning with
+        ``failure_message`` and returns ``False``.
         """
         try:
             client.delete_store_model(
@@ -421,19 +611,22 @@ class HarnessRunner:
                     Issue(
                         severity="warning",
                         model_id=model_id,
-                        message="Failed to evict staged model from store",
+                        message=failure_message,
                         evidence={"error": str(exc)},
                     )
                 )
+            return False
         except Exception as exc:  # noqa: BLE001 - eviction is best-effort
             report.issues.append(
                 Issue(
                     severity="warning",
                     model_id=model_id,
-                    message="Failed to evict staged model from store",
+                    message=failure_message,
                     evidence={"error": str(exc)},
                 )
             )
+            return False
+        return True
 
     def _teardown_harness_instances(
         self,
@@ -1043,8 +1236,33 @@ class HarnessRunner:
     def _ensure_store_download(
         self, client: SkulkClient, model_id: str, report: RunReport
     ) -> None:
+        """Request a store download for ``model_id`` and wait for it to finish.
+
+        Also decides whether this run *caused* the download, which is what
+        makes the model eligible for default deletion after teardown. The
+        store answers the request with ``complete`` when it already holds the
+        model, so only a request that starts a transfer counts. A transfer
+        that was already pending or downloading before the request (an
+        operator's own download, which the request merely joins) does not.
+        If the status probe fails or answers with a state that does not prove
+        no transfer was running, ownership is unknown: the model is never
+        claimed (so never deleted by default) and the report says why.
+        """
+        # Claim only on a conclusive "nothing was running" answer; a probe
+        # error must not let the harness adopt an operator's transfer.
+        no_prior_transfer = False
+        probe_problem = ""
         try:
-            client.request_store_download(model_id)
+            prior_status = _store_status_text(
+                client.get_store_download_status(model_id) or {}
+            )
+            no_prior_transfer = prior_status in _STORE_NO_TRANSFER_RUNNING
+            if not no_prior_transfer and prior_status not in _STORE_TRANSFER_IN_PROGRESS:
+                probe_problem = f"inconclusive status {prior_status or '(empty)'!r}"
+        except Exception as exc:  # noqa: BLE001 - ownership probe is best-effort
+            probe_problem = f"{type(exc).__name__}: {exc}"
+        try:
+            response = client.request_store_download(model_id) or {}
         except (SkulkApiError, httpx.HTTPError) as exc:
             report.issues.append(
                 Issue(
@@ -1055,6 +1273,26 @@ class HarnessRunner:
                 )
             )
             return
+        started_store_transfer = (
+            _store_status_text(response) in _STORE_TRANSFER_IN_PROGRESS
+            # Without a store the download lands on the answering node, which
+            # DELETE /store/models cannot reach; leave those alone.
+            and response.get("destination", "store") == "store"
+        )
+        if started_store_transfer and no_prior_transfer:
+            self._harness_downloaded_models.add(model_id)
+        elif started_store_transfer and probe_problem:
+            report.issues.append(
+                Issue(
+                    severity="warning",
+                    model_id=model_id,
+                    message=(
+                        "Could not tell whether this run started the model's "
+                        "store download; keeping it in the store after the run"
+                    ),
+                    evidence={"status_probe": probe_problem},
+                )
+            )
         deadline = time.monotonic() + self.config.store_download_timeout_s
         while time.monotonic() < deadline:
             try:
@@ -1062,7 +1300,7 @@ class HarnessRunner:
             except (SkulkApiError, httpx.HTTPError):
                 time.sleep(self.config.poll_interval_s)
                 continue
-            status_text = str(status.get("status") or status.get("state") or "").lower()
+            status_text = _store_status_text(status)
             if status_text in {"complete", "completed", "ready", "succeeded"}:
                 return
             if status_text in {"failed", "error"}:
@@ -5772,6 +6010,12 @@ def _clear_deferred_placement_issues(report: RunReport, model_id: str) -> None:
             and issue.message.startswith(_DEFERRED_PLACEMENT_MESSAGE_PREFIXES)
         )
     ]
+
+
+def _store_status_text(status: Mapping[str, object]) -> str:
+    """Normalize a store download status payload to its lowercase state name."""
+
+    return str(status.get("status") or status.get("state") or "").lower()
 
 
 def _store_registry_entries(

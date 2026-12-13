@@ -112,12 +112,28 @@ every explicitly eligible inventory entry.
 | `--retain-instances` | `run` | Leave created instances running (the default) |
 | `--delete-created-instances` | `run` | Delete instances the harness created |
 | `--delete-staged-models` | `run` | Evict staged model weights after a run |
+| `--keep-downloaded-models` | `run` | Keep models this run downloaded into the store (see below) |
 | `--sharding` | `plan`, `run` | Exact contract: `Pipeline` or `Tensor` |
 | `--instance-meta` | `plan`, `run` | Exact contract: `MlxRing`, `MlxJaccl`, or `LlamaRpc` |
 | `--min-nodes` | `plan`, `run` | Set a hard minimum node count |
 | `--max-nodes` | `plan`, `run` | Set a hard maximum node count |
 | `--exclude-nodes` | `run` | Comma-separated friendly node names to exclude from placement |
 | `--fail-on-issue` | `run` | Exit non-zero on failed results or error issues (the default; disable with `--no-fail-on-issue`) |
+
+With `--ensure-store-downloads`, the harness remembers which models it caused
+to be downloaded: models that were neither in the store nor already downloading
+when it asked for them. Once a model's instance is torn down
+(`--delete-created-instances`), the harness deletes exactly those models from
+the store, so a long battery frees the disk it uses as it goes. Models placed
+only as a test's helper (for example a chat or speech model in a chain test),
+and models that never got an instance, are deleted at the end of the run.
+Models already in the store before the run are never deleted this way, and
+neither is a model whose prior download state the harness could not read (the
+report records a warning instead). Each
+deletion is recorded as an `info` issue in the report, and a failed deletion
+as a warning. `--keep-downloaded-models` turns this off;
+`--delete-staged-models` still deletes every model a run used, whether or not
+the run downloaded it.
 
 `plan` and `run` do not substitute another placement shape when the requested
 sharding or instance metadata is unavailable. Preview selection fails visibly
