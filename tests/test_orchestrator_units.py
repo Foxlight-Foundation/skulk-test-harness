@@ -5247,3 +5247,23 @@ def test_not_ready_message_names_each_cause() -> None:
     assert "failed while loading" in msg("load_failed").lower()
     assert "readiness timeout" in msg("ready_timeout").lower()
     assert "churn" in msg("churn").lower()
+
+
+def test_catalog_entry_model_id_prefers_card_id_over_source_repository() -> None:
+    """An alias card resolves to its card ID, not the repository it downloads from.
+
+    ``GET /models`` reports ``hugging_face_id`` as the card's artifact repository.
+    For audio.cpp speech cards that repository (``audio-cpp/audio.cpp-gguf``) is
+    not a model ID, and placing it answers 404.
+    """
+    from skulk_test_harness.orchestrator import _model_id_from_catalog_entry
+
+    entry: dict[str, object] = {
+        "id": "audio-cpp/Kokoro-82M-GGUF",
+        "hugging_face_id": "audio-cpp/audio.cpp-gguf",
+    }
+    assert _model_id_from_catalog_entry(entry) == "audio-cpp/Kokoro-82M-GGUF"
+    assert (
+        _model_id_from_catalog_entry({"model_id": "a/b", "id": "c/d"}) == "a/b"
+    )
+    assert _model_id_from_catalog_entry({"hugging_face_id": "e/f"}) == "e/f"
