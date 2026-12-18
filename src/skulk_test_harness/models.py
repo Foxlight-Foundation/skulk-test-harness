@@ -492,6 +492,24 @@ class FreshInstallPhysicalFleet(HarnessBaseModel):
             "form one original cluster."
         ),
     )
+    model_store_target: str | None = Field(
+        default=None,
+        description=(
+            "Member that hosts the fresh fleet's model store. Before first start "
+            "every member's installer-written skulk.yaml names it as the shared "
+            "store host, as that file's own comment tells an operator to do. "
+            "Omitted keeps the installer default, where the fleet converges on "
+            "the elected master's store wherever that lands."
+        ),
+    )
+    model_store_address: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Address the other members use to reach model_store_target's store "
+            "listener. Required with model_store_target."
+        ),
+    )
     allow_running_models: bool = Field(
         default=False,
         description=(
@@ -522,6 +540,15 @@ class FreshInstallPhysicalFleet(HarnessBaseModel):
             raise ValueError("physical fleet qualification_targets must be members")
         if len(set(self.qualification_targets)) != len(self.qualification_targets):
             raise ValueError("physical fleet qualification_targets must be unique")
+        if (self.model_store_target is None) != (self.model_store_address is None):
+            raise ValueError(
+                "physical fleet model_store_target and model_store_address go together"
+            )
+        if (
+            self.model_store_target is not None
+            and self.model_store_target not in self.member_targets
+        ):
+            raise ValueError("physical fleet model_store_target must be a member")
         if self.original_segments is not None:
             grouped = [name for segment in self.original_segments for name in segment]
             if any(not segment for segment in self.original_segments):
