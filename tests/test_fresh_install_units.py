@@ -2846,6 +2846,18 @@ def test_random_vision_fixture_has_exact_judge_free_contract(tmp_path: Path) -> 
     assert not first.response_format_matches(f"I see {exact_response}")
     assert not first.response_format_matches(f"COLOR SHAPE | CODE {first.code}")
     assert not first.response_format_matches(f"{exact_response}\n{exact_response}")
+    one_fact_per_line = f"{first.code}\n{first.color}\n{first.shape}"
+    assert first.response_format_matches(one_fact_per_line)
+    assert first.response_format_matches(
+        f"Here is what I see.\n1. {grouped_code}\n2. {first.color}\n3. {first.shape}."
+    )
+    assert not first.response_format_matches(
+        f"{one_fact_per_line}\n{one_fact_per_line}"
+    )
+    assert not first.response_format_matches(f"{first.code}\n{first.color}")
+    assert not first.response_format_matches(
+        f"{first.color}\n{first.shape}\n{first.code}"
+    )
     assert not first.response_format_matches(
         f"{exact_response} " + "repeated output " * 100
     )
