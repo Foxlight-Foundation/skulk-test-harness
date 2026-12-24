@@ -1684,6 +1684,9 @@ class _FakeClient:
         self.streaming_transcription_requests: list[dict[str, object]] = []
         self.realtime_requests: list[dict[str, object]] = []
 
+    def detect_machines_out_of_step(self) -> list[Issue]:
+        return []
+
     def __enter__(self) -> "_FakeClient":
         return self
 

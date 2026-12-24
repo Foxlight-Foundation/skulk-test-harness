@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Every executed run, and `doctor`, now asks each machine directly how far it has
+  followed the cluster, and fails when one falls behind and does not catch up
+  within a minute. A Skulk 2.6 machine stayed connected and "healthy" for twelve
+  hours while ignoring every placement, and no test noticed.
 - The `real-world-chat` test set exercises chat the way a person uses it, and
   sends no output limit: a reply longer than 4096 tokens, a long guide, a whole
   web page, mixed formatting and languages, a question about long pasted text, a

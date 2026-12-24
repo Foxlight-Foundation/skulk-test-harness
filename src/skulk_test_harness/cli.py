@@ -752,6 +752,7 @@ def doctor(config: ConfigPath = Path("skulk-harness.yaml")) -> None:
         state = client.get_state()
         models = client.list_models()
         issues = client.detect_runner_state_drift()
+        issues.extend(client.detect_machines_out_of_step())
 
     instances = _dict_field(state, "instances")
     runners = _dict_field(state, "runners")

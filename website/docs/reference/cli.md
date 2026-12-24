@@ -15,7 +15,7 @@ current directory, falling back to built-in defaults if absent).
 
 | Command | Needs live cluster | Mutates cluster | Purpose |
 | --- | --- | --- | --- |
-| `doctor` | Yes | No | Print API and cluster summary |
+| `doctor` | Yes | No | Print API and cluster summary, and check that every machine still follows the cluster |
 | `plan` | Yes | No | Resolve models and preview run work |
 | `run` without `--execute` | Yes | No | Dry-run form of `run` |
 | `run --execute` | Yes | Yes | Place models and run tests |
