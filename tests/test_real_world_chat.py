@@ -18,6 +18,7 @@ from skulk_test_harness.models import (
 )
 from skulk_test_harness.orchestrator import HarnessRunner, _repetition_loop
 from skulk_test_harness.specs import load_test_sets
+from skulk_test_harness.utils import extract_code_blocks
 
 
 def _reply(
@@ -183,6 +184,93 @@ def test_a_short_reply_never_counts_as_proof_of_a_long_one(
         assert messages[0].startswith(expected)
 
 
+@pytest.mark.parametrize(
+    ("numbers", "complete"),
+    [
+        (range(1, 2001), True),
+        ([n for n in range(1, 2001) if n != 1001], False),
+        (range(1, 1500), False),
+        ([*range(1, 2001), 2001], False),
+        ([2, 1, *range(3, 2001)], False),
+    ],
+)
+def test_a_single_lost_number_fails_the_long_count(
+    tmp_path: Path, numbers: list[int], complete: bool
+) -> None:
+    test = PromptTest(
+        name="count", prompt="hi", success=SuccessCriteria(complete_integers=2000)
+    )
+
+    messages, _ = _run(tmp_path, test, _reply("\n".join(map(str, numbers))))
+
+    assert (messages == []) is complete
+
+
+GOOD_PYTHON = "```python\nclass Cart:\n    def total(self) -> int:\n        return 1\n```"
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (f"Here:\n{GOOD_PYTHON}\n```json\n[1, 2]\n```\nDone.", []),
+        (
+            f"{GOOD_PYTHON}\n```json\n[1, 2",
+            [
+                "A code block was never closed, so the code is incomplete",
+                "Generated json is not valid code",
+            ],
+        ),
+        (
+            "```python\ndef total(:\n```\n```json\n{}\n```",
+            [
+                "Generated python is not valid code",
+                "Generated Python is missing requested parts",
+            ],
+        ),
+        (
+            GOOD_PYTHON,
+            ["Too few code blocks (1 < 2)", "No json code block in the reply"],
+        ),
+    ],
+)
+def test_generated_code_must_arrive_whole_and_parse(
+    tmp_path: Path, reply: str, expected: list[str]
+) -> None:
+    test = PromptTest(
+        name="code",
+        kind="code",
+        prompt="hi",
+        success=SuccessCriteria(
+            min_code_blocks=2,
+            valid_code_languages=["python", "json"],
+            python_definitions=["Cart", "total"],
+        ),
+    )
+
+    messages, _ = _run(tmp_path, test, _reply(reply))
+
+    assert messages == expected
+
+
+def test_code_blocks_follow_markdown_fence_rules() -> None:
+    text = (
+        '1. Step\n   ```python\n   text = "```"\n   ```\n'
+        "````markdown\n```bash\nls\n```\n````\n"
+        "~~~\nplain\n~~~\n"
+        "Use ```inline``` here.\n"
+        "```sh\necho cut"
+    )
+
+    blocks = extract_code_blocks(text)
+
+    assert [(b.language, b.body, b.closed) for b in blocks] == [
+        ("python", 'text = "```"', True),
+        ("markdown", "```bash\nls\n```", True),
+        ("", "plain", True),
+        ("sh", "echo cut", False),
+    ]
+
+
 def test_conversation_carries_history_and_checks_every_reply(tmp_path: Path) -> None:
     test = PromptTest(
         name="conversation",
@@ -251,7 +339,8 @@ def test_real_world_set_never_sets_a_limit_and_always_checks_the_ending(
 ) -> None:
     tests = load_test_sets(Path(path)).test_sets["real-world-chat"].tests
 
-    assert len(tests) == 7
+    assert len(tests) == 11
+    assert sum(test.name.startswith("code-") for test in tests) == 4
     for test in tests:
         assert test.omit_max_tokens, test.name
         assert test.success.required_finish_reasons == ["stop"], test.name

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import concurrent.futures
@@ -13,7 +14,7 @@ import re
 import statistics
 import time
 import wave
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import TypedDict
@@ -61,6 +62,8 @@ from skulk_test_harness.models import (
 )
 from skulk_test_harness.reporting import ReportWriter
 from skulk_test_harness.utils import (
+    CodeBlock,
+    extract_code_blocks,
     extract_first_code_block,
     maybe_write_artifact,
     slugify,
@@ -6384,6 +6387,37 @@ def _score_output(
                     message="Output did not look like a playable single-file HTML/canvas artifact",
                 )
             )
+    issues.extend(_score_code_blocks(model_id, test_name, text, criteria))
+    if criteria.complete_integers:
+        expected = list(range(1, criteria.complete_integers + 1))
+        found = [int(match) for match in re.findall(r"\d+", text)]
+        if found != expected:
+            position = next(
+                (
+                    index
+                    for index, (want, got) in enumerate(
+                        zip(expected, found, strict=False)
+                    )
+                    if want != got
+                ),
+                min(len(expected), len(found)),
+            )
+            issues.append(
+                Issue(
+                    severity="error",
+                    model_id=model_id,
+                    test_name=test_name,
+                    message=(
+                        f"Output is not exactly the integers 1..{len(expected)}: "
+                        "some are missing, extra or out of order"
+                    ),
+                    evidence={
+                        "found_count": len(found),
+                        "first_difference_after": position,
+                        "found_there": found[position : position + 5],
+                    },
+                )
+            )
     if criteria.in_order_integers:
         target = criteria.in_order_integers
         # Integers in [1, target] in emission order must be strictly ascending.
@@ -6438,6 +6472,84 @@ def _score_output(
         )
     )
     return issues
+
+
+def _score_code_blocks(
+    model_id: str, test_name: str, text: str, criteria: SuccessCriteria
+) -> list[Issue]:
+    """Check that generated programs arrived whole and are valid code.
+
+    Parsing is enough to catch code that was cut off, reordered or corrupted.
+    The code is never run: it is untrusted model output.
+    """
+
+    if not (
+        criteria.min_code_blocks
+        or criteria.valid_code_languages
+        or criteria.python_definitions
+    ):
+        return []
+    problems: list[tuple[str, dict[str, object]]] = []
+    blocks = extract_code_blocks(text)
+    if len(blocks) < criteria.min_code_blocks:
+        problems.append(
+            (
+                f"Too few code blocks ({len(blocks)} < {criteria.min_code_blocks})",
+                {"languages": [block.language for block in blocks]},
+            )
+        )
+    if any(not block.closed for block in blocks):
+        problems.append(
+            (
+                "A code block was never closed, so the code is incomplete",
+                {"last_lines": blocks[-1].body.splitlines()[-3:]},
+            )
+        )
+    python = [block for block in blocks if block.language in {"python", "py"}]
+    by_language: dict[str, tuple[list[CodeBlock], Callable[[str], object]]] = {
+        "python": (python, ast.parse),
+        "json": ([b for b in blocks if b.language == "json"], json.loads),
+    }
+    for language in criteria.valid_code_languages:
+        candidates, parse = by_language[language]
+        if not candidates:
+            problems.append((f"No {language} code block in the reply", {}))
+        for block in candidates:
+            try:
+                parse(block.body)
+            except (SyntaxError, ValueError, RecursionError) as error:
+                problems.append(
+                    (f"Generated {language} is not valid code", {"error": str(error)})
+                )
+    if criteria.python_definitions:
+        defined: set[str] = set()
+        for block in python:
+            try:
+                tree = ast.parse(block.body)
+            except (SyntaxError, ValueError, RecursionError):
+                continue
+            defined.update(
+                node.name
+                for node in ast.walk(tree)
+                if isinstance(
+                    node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                )
+            )
+        missing = [name for name in criteria.python_definitions if name not in defined]
+        if missing:
+            problems.append(
+                ("Generated Python is missing requested parts", {"missing": missing})
+            )
+    return [
+        Issue(
+            severity="error",
+            model_id=model_id,
+            test_name=test_name,
+            message=message,
+            evidence=evidence,
+        )
+        for message, evidence in problems
+    ]
 
 
 def _score_chat_delivery(

@@ -143,6 +143,10 @@ Each map key must match the test set's `name`.
 | `min_generated_chars` | Minimum visible plus reasoning characters |
 | `min_tool_calls` | Minimum tool call count |
 | `in_order_integers` | Require integers 1 through N in order |
+| `complete_integers` | Require exactly the integers 1 through N, each once and in order; a skipped or lost number fails |
+| `min_code_blocks` | Minimum fenced code blocks; every opened block must also be closed |
+| `valid_code_languages` | For `python` and `json`, require at least one marked block and require all such blocks to parse. Code is never run |
+| `python_definitions` | Functions or classes the reply's Python blocks must define |
 | `required_substrings` | Strings that must appear |
 | `forbidden_substrings` | Strings that must not appear |
 | `required_regexes` | Regex patterns that must match |
@@ -168,7 +172,7 @@ Each map key must match the test set's `name`.
 | Name | Purpose |
 | --- | --- |
 | `chat-tests` | General chat sanity |
-| `real-world-chat` | Everyday chat with no output limit: long replies, whole files, mixed languages, long pasted text and a growing conversation |
+| `real-world-chat` | Everyday chat with no output limit: long replies, code generation and repair, whole files, mixed languages, long pasted text and growing conversations |
 | `code-tests` | Code generation checks |
 | `tool-tests` | Tool-call coverage with static mocks |
 | `throughput` | Sustained decode throughput smoke |

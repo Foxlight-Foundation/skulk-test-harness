@@ -44,9 +44,10 @@ test_sets:
   real-world-chat:
     name: real-world-chat
     description: >-
-      Everyday chat with no output limit set: long replies, whole files, mixed
-      formatting, long pasted text and a growing conversation. Fails when a reply
-      is cut off, freezes, starts late or gets stuck repeating itself.
+      Everyday chat with no output limit set: long replies, generated code, whole
+      files, mixed formatting, long pasted text and growing conversations. Fails
+      when a reply is cut off, freezes, starts late or gets stuck repeating
+      itself, and when generated code is incomplete or does not parse.
     tests:
       - name: long-reply-past-4096-tokens
         kind: chat
@@ -61,9 +62,7 @@ test_sets:
         success:
           required_finish_reasons: [stop]
           min_completion_tokens: 4200
-          in_order_integers: 2000
-          required_regexes:
-            - "(?m)^2000\\s*\\Z"
+          complete_integers: 2000
           max_first_byte_s: 60
           max_text_gap_s: 20
 
@@ -110,6 +109,158 @@ test_sets:
           max_first_byte_s: 60
           max_text_gap_s: 20
 
+      - name: code-python-command-line-tool
+        kind: code
+        description: A complete Python program of a few hundred lines.
+        prompt: |
+          Write a complete Python 3 command-line tool that finds duplicate files. Use
+          only the standard library. It takes one or more folders, compares files by
+          size and then by SHA-256, skips files it cannot read, and prints groups of
+          duplicates with the space each group wastes. Add --json, --min-size and
+          --ignore options. Use type hints and docstrings. Include functions named
+          hash_file, find_duplicates, format_size and main. Reply with the whole
+          program in one python code block, then two example commands.
+        omit_max_tokens: true
+        temperature: null
+        enable_thinking: false
+        success:
+          required_finish_reasons: [stop]
+          min_code_block_chars: 2500
+          min_code_blocks: 1
+          valid_code_languages: [python]
+          python_definitions: [hash_file, find_duplicates, format_size, main]
+          required_substrings: [argparse, hashlib]
+          forbidden_substrings: ["\uFFFD"]
+          forbid_repetition_loop: true
+          max_first_byte_s: 60
+          max_text_gap_s: 20
+
+      - name: code-fix-and-return-whole-file
+        kind: code
+        description: Existing code is pasted in, repaired and returned in full.
+        prompt: |
+          This file has bugs: the discount is applied twice, an empty cart crashes the
+          average, and remove_item deletes while looping. Fix them without renaming
+          anything, add a clear method, and reply with the entire corrected file in one
+          python code block followed by a short list of what you changed.
+
+          ```python
+          from dataclasses import dataclass, field
+
+
+          @dataclass
+          class Item:
+              name: str
+              price: float
+              quantity: int = 1
+
+
+          @dataclass
+          class Cart:
+              items: list[Item] = field(default_factory=list)
+              discount: float = 0.0
+
+              def add_item(self, name: str, price: float, quantity: int = 1) -> None:
+                  self.items.append(Item(name, price, quantity))
+
+              def remove_item(self, name: str) -> None:
+                  for item in self.items:
+                      if item.name == name:
+                          self.items.remove(item)
+
+              def subtotal(self) -> float:
+                  total = sum(item.price * item.quantity for item in self.items)
+                  return total * (1 - self.discount)
+
+              def total(self) -> float:
+                  return self.subtotal() * (1 - self.discount)
+
+              def average_price(self) -> float:
+                  count = sum(item.quantity for item in self.items)
+                  return self.subtotal() / count
+
+
+          def print_receipt(cart: Cart) -> None:
+              for item in cart.items:
+                  print(f"{item.name:<20}{item.quantity:>4}{item.price:>10.2f}")
+              print(f"{'Total':<24}{cart.total():>10.2f}")
+          ```
+        omit_max_tokens: true
+        temperature: null
+        enable_thinking: false
+        success:
+          required_finish_reasons: [stop]
+          min_code_blocks: 1
+          valid_code_languages: [python]
+          python_definitions:
+            - Item
+            - Cart
+            - add_item
+            - remove_item
+            - subtotal
+            - total
+            - average_price
+            - clear
+            - print_receipt
+          forbidden_substrings: ["\uFFFD"]
+          forbid_repetition_loop: true
+          max_first_byte_s: 60
+          max_text_gap_s: 20
+
+      - name: code-small-project-in-several-languages
+        kind: code
+        description: Six files in six languages in one reply.
+        prompt: |
+          Create a small bookmarks web service. Reply with exactly six fenced code
+          blocks, each marked with its language, and one line before each naming the
+          file: main.py (python, FastAPI with add, list and delete), schema.sql (sql),
+          client.ts (typescript, a typed fetch client), example.json (json, three sample
+          bookmarks, no comments), Dockerfile (dockerfile), and run.sh (bash).
+        omit_max_tokens: true
+        temperature: null
+        enable_thinking: false
+        success:
+          required_finish_reasons: [stop]
+          min_code_blocks: 6
+          valid_code_languages: [python, json]
+          required_regexes:
+            - "(?i)create table"
+            - "(?i)```(typescript|ts)"
+            - "(?m)^\\s*FROM \\S+"
+          forbidden_substrings: ["\uFFFD"]
+          forbid_repetition_loop: true
+          max_first_byte_s: 60
+          max_text_gap_s: 20
+
+      - name: code-session-that-grows
+        kind: code
+        description: Write a module, extend it, then test it, across three messages.
+        prompt: >-
+          Write a Python module with a class TokenBucket for rate limiting. Give it a
+          capacity, a refill rate per second, and a try_acquire method. Make it safe to
+          use from several threads. Reply with the code in one python code block.
+        conversation:
+          - >-
+            Add a class KeyedLimiter that keeps one TokenBucket per key and forgets
+            keys unused for a set time. Reply with the whole updated module.
+          - >-
+            Now write pytest tests for both classes in one python code block. Use a fake
+            clock, not sleep. Include functions named test_bucket_refills and
+            test_keys_are_independent.
+        omit_max_tokens: true
+        temperature: null
+        enable_thinking: false
+        success:
+          required_finish_reasons: [stop]
+          min_code_blocks: 1
+          valid_code_languages: [python]
+          python_definitions: [test_bucket_refills, test_keys_are_independent]
+          required_substrings: [TokenBucket, KeyedLimiter]
+          forbidden_substrings: ["\uFFFD"]
+          forbid_repetition_loop: true
+          max_first_byte_s: 60
+          max_text_gap_s: 20
+
       - name: mixed-formatting-and-languages
         kind: chat
         description: Tables, code, math, emoji and several scripts in one reply.
@@ -126,9 +277,9 @@ test_sets:
         success:
           required_finish_reasons: [stop]
           min_chars: 600
+          valid_code_languages: [json]
           required_regexes:
             - "(?m)^\\s*\\|.*\\|\\s*$"
-            - "```json"
             - "[\\u3040-\\u30ff\\u4e00-\\u9fff]"
             - "[\\u0600-\\u06ff]"
             - "[\\u0900-\\u097f]"

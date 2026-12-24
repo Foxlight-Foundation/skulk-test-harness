@@ -12,10 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `real-world-chat` test set exercises chat the way a person uses it, and
   sends no output limit: a reply longer than 4096 tokens, a long guide, a whole
   web page, mixed formatting and languages, a question about long pasted text, a
-  six-turn conversation, and thinking followed by an answer. Every other set
+  six-turn conversation, thinking followed by an answer, and four coding tasks
+  (a full command-line program, a pasted file repaired and returned whole, a
+  six-file project in six languages, and a module that grows over three
+  messages). Every other set
   sends `max_tokens`, so none of them could see Skulk's own default cut a reply
   short. The E2E battery and its fresh-fleet variant run it on one MLX model and
   one llama-server model.
+- Code checks `min_code_blocks`, `valid_code_languages` and
+  `python_definitions`, which require generated code to arrive whole, parse and
+  define what was asked for without running it, and `complete_integers`.
 - `omit_max_tokens` and `conversation` for ordinary text tests, and the checks
   `required_finish_reasons`, `min_completion_tokens`, `max_text_gap_s` and
   `forbid_repetition_loop`. `max_first_byte_s` now applies to chat too. Chat

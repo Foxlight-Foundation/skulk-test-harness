@@ -973,6 +973,37 @@ class SuccessCriteria(HarnessBaseModel):
     required_regexes: list[str] = Field(default_factory=list)
     expected_tool_calls: list["ExpectedToolCall"] = Field(default_factory=list)
     require_html_artifact: bool = False
+    complete_integers: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "When > 0, the integers in the reply must be exactly 1..N, each once "
+            "and in order. Stricter than in_order_integers, which cannot see a "
+            "number that was skipped or lost on the way."
+        ),
+    )
+    min_code_blocks: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Minimum number of fenced code blocks. Also requires every block that "
+            "was opened to be closed, so a program cut off midway fails."
+        ),
+    )
+    valid_code_languages: list[Literal["python", "json"]] = Field(
+        default_factory=list,
+        description=(
+            "For each language, require at least one fenced block marked with it, "
+            "and require all such blocks to parse. The code is never run."
+        ),
+    )
+    python_definitions: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Functions or classes, by name, that the reply's Python blocks must "
+            "define between them."
+        ),
+    )
     required_finish_reasons: list[str] = Field(
         default_factory=list,
         description=(
