@@ -2749,7 +2749,7 @@ class SkulkClient:
         try:
             names = self._friendly_names_by_node_id()
             owners = self.get_cluster_api_owners()
-        except (httpx.HTTPError, TypeError) as exc:
+        except (httpx.HTTPError, SkulkApiError, TypeError) as exc:
             return [
                 Issue(
                     severity="warning",

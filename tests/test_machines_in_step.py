@@ -5,7 +5,7 @@ from collections.abc import Iterator
 import pytest
 
 from skulk_test_harness import client as client_module
-from skulk_test_harness.client import ClusterApiOwner, SkulkClient
+from skulk_test_harness.client import ClusterApiOwner, SkulkApiError, SkulkClient
 from skulk_test_harness.models import Issue
 
 
@@ -75,3 +75,17 @@ def test_a_machine_that_cannot_be_asked_is_reported_but_does_not_fail(
     issues = _check(monkeypatch, {"a": [10], "b": [None]}, unreachable=("c",))
     assert [issue.severity for issue in issues] == ["info"]
     assert issues[0].evidence == {"machines": ["b", "c"]}
+
+
+def test_a_refused_question_never_costs_a_finished_run_its_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = SkulkClient("http://controller.test:52415")
+
+    def refuse() -> dict[str, object]:
+        raise SkulkApiError("GET", "/state", 503, "restarting")
+
+    monkeypatch.setattr(client, "get_state", refuse)
+    assert [issue.severity for issue in client.detect_machines_out_of_step()] == [
+        "warning"
+    ]
