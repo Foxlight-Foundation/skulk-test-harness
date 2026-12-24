@@ -247,6 +247,7 @@ class HarnessRunner:
             )
             report.issues.extend(fp_issues)
             report.fingerprint = fingerprint
+            report.issues.extend(client.detect_machines_out_of_step())
             finished = report.finish()
             writer.write(finished)
             return finished

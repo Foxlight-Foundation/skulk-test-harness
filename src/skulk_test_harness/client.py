@@ -2734,6 +2734,102 @@ class SkulkClient:
             raw_events=[event],
         )
 
+    def detect_machines_out_of_step(
+        self, *, catch_up_s: float = 60.0, poll_interval_s: float = 3.0
+    ) -> list[Issue]:
+        """Ask every machine directly whether it still follows the cluster.
+
+        A machine can stay connected and report healthy while it listens to a
+        finished session: it then ignores every placement, and nothing in the
+        shared state shows it. Each machine's own event position does. Every one
+        must reach the furthest position seen at the start. Ordinary delivery
+        lag gets ``catch_up_s`` to clear.
+        """
+
+        try:
+            names = self._friendly_names_by_node_id()
+            owners = self.get_cluster_api_owners()
+        except (httpx.HTTPError, SkulkApiError, TypeError) as exc:
+            return [
+                Issue(
+                    severity="warning",
+                    message="Unable to ask the machines whether they follow the cluster",
+                    evidence={"error": repr(exc)},
+                )
+            ]
+        positions = {
+            owner.node_id: _applied_event_index(owner.base_url) for owner in owners
+        }
+        known = [position for position in positions.values() if position is not None]
+        target = max(known, default=-1)
+        deadline = time.monotonic() + catch_up_s
+        waiting = [
+            owner
+            for owner in owners
+            if (position := positions[owner.node_id]) is not None and position < target
+        ]
+        while waiting and time.monotonic() < deadline:
+            time.sleep(poll_interval_s)
+            # Only the latest answer counts. A machine that no longer answers is
+            # unchecked, not proven to be behind.
+            for owner in waiting:
+                positions[owner.node_id] = _applied_event_index(owner.base_url)
+            waiting = [
+                owner
+                for owner in waiting
+                if (position := positions[owner.node_id]) is None or position < target
+            ]
+        behind = [owner for owner in waiting if positions[owner.node_id] is not None]
+
+        issues: list[Issue] = []
+        if behind:
+            issues.append(
+                Issue(
+                    severity="error",
+                    message=(
+                        "Machines disagree about the cluster's history; one may have "
+                        "stopped following it: "
+                        + ", ".join(names.get(owner.node_id, owner.node_id) for owner in behind)
+                    ),
+                    evidence={
+                        "waited_s": catch_up_s,
+                        "expected_at_least": target,
+                        "last_event_applied": {
+                            names.get(node_id, node_id): position
+                            for node_id, position in positions.items()
+                        },
+                    },
+                )
+            )
+        unchecked = sorted(
+            name
+            for node_id, name in names.items()
+            if positions.get(node_id) is None
+        )
+        if unchecked:
+            issues.append(
+                Issue(
+                    severity="info",
+                    message="Could not ask every machine whether it follows the cluster",
+                    evidence={"machines": unchecked},
+                )
+            )
+        return issues
+
+    def _friendly_names_by_node_id(self) -> dict[str, str]:
+        """Return the display name of every machine in the shared state."""
+
+        identities = self.get_state().get("nodeIdentities")
+        if not isinstance(identities, dict):
+            return {}
+        return {
+            str(node_id): str(
+                (info.get("friendlyName") if isinstance(info, dict) else None)
+                or node_id
+            )
+            for node_id, info in identities.items()
+        }
+
     def detect_runner_state_drift(self) -> list[Issue]:
         """Detect divergence between replicated state and local diagnostics."""
 
@@ -2802,6 +2898,19 @@ class SkulkClient:
                     )
                 )
         return issues
+
+
+def _applied_event_index(base_url: str) -> int | None:
+    """Return the last cluster event one machine applied, or ``None``."""
+
+    try:
+        response = httpx.get(f"{base_url}/state", timeout=httpx.Timeout(15.0))
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, json.JSONDecodeError):
+        return None
+    index = payload.get("lastEventAppliedIdx") if isinstance(payload, dict) else None
+    return index if isinstance(index, int) else None
 
 
 def _safe_json_object(data: str) -> dict[str, object] | None:

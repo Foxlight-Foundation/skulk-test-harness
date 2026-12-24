@@ -753,6 +753,7 @@ def doctor(config: ConfigPath = Path("skulk-harness.yaml")) -> None:
         state = client.get_state()
         models = client.list_models()
         issues = client.detect_runner_state_drift()
+        issues.extend(client.detect_machines_out_of_step())
 
     instances = _dict_field(state, "instances")
     runners = _dict_field(state, "runners")
@@ -770,7 +771,10 @@ def doctor(config: ConfigPath = Path("skulk-harness.yaml")) -> None:
     table.add_row("State drift issues", str(len(issues)))
     console.print(table)
     for issue in issues:
-        console.print(f"[yellow]warning[/yellow] {issue.message} {issue.evidence}")
+        label = "[red]error[/red]" if issue.severity == "error" else "[yellow]warning[/yellow]"
+        console.print(f"{label} {issue.message} {issue.evidence}")
+    if any(issue.severity == "error" for issue in issues):
+        raise typer.Exit(code=1)
 
 
 @app.command("chat-page")

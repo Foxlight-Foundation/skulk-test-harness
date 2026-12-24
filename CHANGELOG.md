@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Every executed run, and `doctor`, now asks each machine directly how far it has
+  followed the cluster, and fails when one falls behind and does not catch up
+  within a minute. A Skulk 2.6 machine stayed connected and "healthy" for twelve
+  hours while ignoring every placement, and no test noticed.
 - `skulk-harness chat-page` checks that the built-in chat page stays usable
   while a very long reply arrives. It streams one fixed 34,000-character coding
   reply into the real page, types while it arrives, and fails when the page is
