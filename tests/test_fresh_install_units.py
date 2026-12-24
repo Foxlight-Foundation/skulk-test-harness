@@ -3162,6 +3162,38 @@ def test_background_heartbeat_fails_a_stall_too_close_to_expiry() -> None:
     heartbeat.stop()
 
 
+def test_lease_expiry_stops_work_while_a_renewal_is_still_blocked() -> None:
+    """A renewal stuck on the network must not hide that the lease ran out."""
+
+    renewing = threading.Event()
+    unblock = threading.Event()
+
+    class BlockedStore(_LeaseStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.current = _held_lease(seconds=1)
+
+        def extend(self, *, ttl_s: float | None = None) -> LeaseOutcome:
+            del ttl_s
+            renewing.set()
+            unblock.wait(10)
+            raise subprocess.TimeoutExpired("git push", 30)
+
+    heartbeat = AuthoritativeLeaseHeartbeat(
+        BlockedStore(), holder="codex", ttl_s=1, interval_s=0.001
+    )
+    heartbeat.start()
+    try:
+        assert renewing.wait(1)
+        heartbeat.raise_if_failed()
+        time.sleep(1.1)
+        with pytest.raises(LeaseHeartbeatError, match="expired before a renewal"):
+            heartbeat.raise_if_failed()
+    finally:
+        unblock.set()
+        heartbeat.stop()
+
+
 def test_emergency_extension_converts_unexpected_store_failure() -> None:
     """Recovery finalizers must receive their typed heartbeat failure."""
 

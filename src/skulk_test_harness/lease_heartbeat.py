@@ -119,10 +119,22 @@ class AuthoritativeLeaseHeartbeat:
                 )
 
     def raise_if_failed(self) -> None:
-        """Surface a background renewal failure at lifecycle boundaries."""
+        """Surface a failed renewal, or a lease that ran out during a slow one.
+
+        A renewal can block for minutes while the network is down, so the
+        background thread cannot be relied on to notice the expiry itself.
+        Checking the clock here stops the caller's work on time regardless of
+        what that thread is doing.
+        """
 
         if self._failure is not None:
             raise self._failure
+        if self._verified_expiry is not None and self._verified_expiry <= datetime.now(
+            UTC
+        ):
+            raise LeaseHeartbeatError(
+                "the last verified fleet lease expired before a renewal succeeded"
+            )
 
     def emergency_extend(self, *, ttl_s: float) -> FleetLease:
         """Make one final verified extension before leaving a failed lease held."""
