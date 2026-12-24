@@ -77,6 +77,7 @@ from skulk_test_harness.lease_heartbeat import (
     LeaseHeartbeatError,
 )
 from skulk_test_harness.models import (
+    ChatPageLoadEvidence,
     ClusterFingerprint,
     ClusterNodeFingerprint,
     DashboardAudioContract,
@@ -928,6 +929,13 @@ def _write_dashboard_topology_predecessor(
             request_retry_passed=True,
             webkit_loaded=True,
             webkit_text_chat_passed=True,
+            chat_page_load=ChatPageLoadEvidence(
+                model_id=models[0],
+                duration_s=34.0,
+                blocked_share=0.0,
+                longest_block_ms=0.0,
+                passed=True,
+            ),
             passed=False,
         ),
         members=[
@@ -1007,8 +1015,11 @@ def test_dashboard_topology_resumption_seals_only_non_primary_model_cells(
     assert manifest["current_expected_commit"] == new_commit
 
 
+@pytest.mark.parametrize(
+    "other_failure", [{"settings_saved": False}, {"chat_page_load": None}]
+)
 def test_dashboard_resumption_rejects_a_non_topology_dashboard_failure(
-    tmp_path: Path,
+    tmp_path: Path, other_failure: dict[str, object]
 ) -> None:
     """Resumption must not adapt around another dashboard product failure."""
 
@@ -1017,7 +1028,7 @@ def test_dashboard_resumption_rejects_a_non_topology_dashboard_failure(
     predecessor = predecessor.model_copy(
         update={
             "dashboard_experience": predecessor.dashboard_experience.model_copy(
-                update={"settings_saved": False}
+                update=other_failure
             )
         }
     )

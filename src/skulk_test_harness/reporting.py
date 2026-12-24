@@ -318,6 +318,14 @@ def _fresh_install_markdown(report: FreshInstallQualificationReport) -> str:
             f"`{evidence.webkit_loaded}/{evidence.webkit_text_chat_passed}`, "
             f"passed `{evidence.passed}`"
         )
+        load = evidence.chat_page_load
+        if load is not None:
+            lines.append(
+                f"- Long chat reply: page unresponsive for `{load.blocked_share:.0%}` "
+                f"of `{load.duration_s}` s, typical/slowest keystroke "
+                f"`{load.typing_median_ms}/{load.typing_worst_ms}` ms, "
+                f"passed `{load.passed}`"
+            )
     else:
         lines.append("- Not applicable")
     if report.dashboard_audio is not None:

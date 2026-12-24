@@ -28,9 +28,11 @@ from playwright.sync_api import (
 )
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
+from skulk_test_harness.chat_page_load import measure_chat_page_load
 from skulk_test_harness.client import SkulkClient
 from skulk_test_harness.echo_phrase import echo_matched, echo_phrase, echo_prompt
 from skulk_test_harness.models import (
+    ChatPageLoadEvidence,
     DashboardAudioEvidence,
     DashboardExperienceEvidence,
     DashboardJourneyOutcome,
@@ -318,6 +320,7 @@ class DashboardQualifier:
         request_retry_passed = False
         webkit_loaded = False
         webkit_text_chat_passed = False
+        chat_page_load: ChatPageLoadEvidence | None = None
         message: str | None = None
         self.artifact_directory.mkdir(parents=True, exist_ok=True)
 
@@ -361,6 +364,16 @@ class DashboardQualifier:
                 )
                 if message is None and cleanup_error is not None:
                     message = f"Chromium cleanup failed: {cleanup_error}"
+
+            try:
+                chat_page_load = self._measure_chat_page_load(
+                    playwright.chromium, model_id=model_id
+                )
+                if message is None and not chat_page_load.passed:
+                    message = f"Long chat reply: {chat_page_load.message}"
+            except Exception as exception:  # noqa: BLE001 - browser report boundary
+                if message is None:
+                    message = f"Long chat reply check failed: {exception}"
 
             webkit = playwright.webkit.launch(headless=True)
             webkit_context = webkit.new_context(
@@ -408,6 +421,8 @@ class DashboardQualifier:
             and request_retry_passed
             and webkit_loaded
             and webkit_text_chat_passed
+            and chat_page_load is not None
+            and chat_page_load.passed
         )
         return DashboardExperienceEvidence(
             model_id=model_id,
@@ -419,9 +434,37 @@ class DashboardQualifier:
             request_retry_passed=request_retry_passed,
             webkit_loaded=webkit_loaded,
             webkit_text_chat_passed=webkit_text_chat_passed,
+            chat_page_load=chat_page_load,
             passed=passed,
             message=message,
         )
+
+    def qualify_chat_page(self, *, model_id: str) -> ChatPageLoadEvidence:
+        """Check only that the chat page stays usable during a very long reply."""
+
+        with sync_playwright() as playwright:
+            return self._measure_chat_page_load(playwright.chromium, model_id=model_id)
+
+    def _measure_chat_page_load(
+        self, browser_type: BrowserType, *, model_id: str
+    ) -> ChatPageLoadEvidence:
+        """Measure the long reply in its own browser.
+
+        Tracing takes a snapshot of the page for every action, which would slow
+        the very page being timed, so this browser runs without it.
+        """
+
+        browser = browser_type.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            _open(page, f"{self.api_base_url}/chat")
+            self._dismiss_first_run_consent(page)
+            self._select_chat_model(page, model_id=model_id)
+            return measure_chat_page_load(
+                page, model_id=model_id, check_abort=self._check_abort
+            )
+        finally:
+            browser.close()
 
     def _qualify_settings(self, page: Page) -> tuple[bool, bool]:
         """Open the real Settings drawer and round-trip the generated config."""
