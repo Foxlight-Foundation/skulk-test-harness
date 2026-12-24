@@ -79,6 +79,10 @@ cell dense-singles    chat-tests
 cell moe              chat-tests
 cell multinode-large  chat-tests
 cell tensor-sharding  chat-tests        "--sharding Tensor --min-nodes 2"
+# Everyday chat with no output limit set, on each text engine, so Skulk's own
+# defaults are exercised the way the built-in chat exercises them.
+cell real-world-mlx   real-world-chat   "--max-nodes 1"
+cell real-world-gguf  real-world-chat   "--max-nodes 1"
 cell smoke            cancellation
 cell context-admission context-admission
 cell embeddings       embeddings

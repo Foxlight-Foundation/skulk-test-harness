@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import concurrent.futures
@@ -13,7 +14,7 @@ import re
 import statistics
 import time
 import wave
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import TypedDict
@@ -61,6 +62,8 @@ from skulk_test_harness.models import (
 )
 from skulk_test_harness.reporting import ReportWriter
 from skulk_test_harness.utils import (
+    CodeBlock,
+    extract_code_blocks,
     extract_first_code_block,
     maybe_write_artifact,
     slugify,
@@ -1467,39 +1470,62 @@ class HarnessRunner:
             if test.enable_thinking is not None
             else thinking_default
         )
-        try:
-            execution = client.stream_chat(
-                model_id=model_id,
-                messages=messages,
-                max_tokens=test.max_tokens,
-                temperature=test.temperature,
-                top_p=test.top_p,
-                enable_thinking=enable_thinking,
-                reasoning_effort=test.reasoning_effort,
-                tools=test.tools,
-                tool_choice=test.tool_choice,
-                parallel_tool_calls=test.parallel_tool_calls,
-                top_logprobs=test.top_logprobs,
+        max_tokens = None if test.omit_max_tokens else test.max_tokens
+        delivery_issues: list[Issue] = []
+        followups = iter(test.conversation)
+        reply_number = 1
+        while True:
+            try:
+                execution = client.stream_chat(
+                    model_id=model_id,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=test.temperature,
+                    top_p=test.top_p,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=test.reasoning_effort,
+                    tools=test.tools,
+                    tool_choice=test.tool_choice,
+                    parallel_tool_calls=test.parallel_tool_calls,
+                    top_logprobs=test.top_logprobs,
+                )
+            except SkulkApiError as exc:
+                issue = Issue(
+                    severity="error",
+                    model_id=model_id,
+                    test_name=test.name,
+                    message="Generation request failed",
+                    evidence={"error": str(exc), "reply": reply_number},
+                )
+                return TestResult(
+                    model_id=model_id,
+                    test_name=test.name,
+                    repetition=repetition,
+                    passed=False,
+                    output_text="",
+                    reasoning_text="",
+                    tool_calls=[],
+                    metrics=_empty_metrics(),
+                    issues=[*delivery_issues, issue],
+                )
+            delivery_issues.extend(
+                _score_chat_delivery(
+                    model_id,
+                    test.name,
+                    execution,
+                    test.success,
+                    reply_number=reply_number,
+                )
             )
-        except SkulkApiError as exc:
-            issue = Issue(
-                severity="error",
-                model_id=model_id,
-                test_name=test.name,
-                message="Generation request failed",
-                evidence={"error": str(exc)},
-            )
-            return TestResult(
-                model_id=model_id,
-                test_name=test.name,
-                repetition=repetition,
-                passed=False,
-                output_text="",
-                reasoning_text="",
-                tool_calls=[],
-                metrics=_empty_metrics(),
-                issues=[issue],
-            )
+            followup = next(followups, None)
+            if followup is None:
+                break
+            messages = [
+                *messages,
+                {"role": "assistant", "content": execution.text},
+                {"role": "user", "content": followup},
+            ]
+            reply_number += 1
 
         roundtrip_issues: list[Issue] = []
         scored_execution = execution
@@ -1517,7 +1543,7 @@ class HarnessRunner:
                     scored_execution = client.stream_chat(
                         model_id=model_id,
                         messages=roundtrip_messages,
-                        max_tokens=test.max_tokens,
+                        max_tokens=max_tokens,
                         temperature=test.temperature,
                         top_p=test.top_p,
                         enable_thinking=test.enable_thinking,
@@ -1545,6 +1571,22 @@ class HarnessRunner:
             wall_tps=scored_execution.metrics.wall_tps,
         )
         issues.extend(roundtrip_issues)
+        issues.extend(delivery_issues)
+        if scored_execution is not execution:
+            issues.extend(
+                _score_chat_delivery(
+                    model_id,
+                    test.name,
+                    scored_execution,
+                    test.success.model_copy(update={"min_completion_tokens": 0}),
+                    reply_number=reply_number + 1,
+                )
+            )
+        issues.extend(
+            _score_completion_tokens(
+                model_id, test.name, scored_execution, test.success
+            )
+        )
         artifact_path = _artifact_path(
             artifact_dir, model_id, test, repetition, execution
         )
@@ -6345,6 +6387,37 @@ def _score_output(
                     message="Output did not look like a playable single-file HTML/canvas artifact",
                 )
             )
+    issues.extend(_score_code_blocks(model_id, test_name, text, criteria))
+    if criteria.complete_integers:
+        expected = list(range(1, criteria.complete_integers + 1))
+        found = [int(match) for match in re.findall(r"\d+", text)]
+        if found != expected:
+            position = next(
+                (
+                    index
+                    for index, (want, got) in enumerate(
+                        zip(expected, found, strict=False)
+                    )
+                    if want != got
+                ),
+                min(len(expected), len(found)),
+            )
+            issues.append(
+                Issue(
+                    severity="error",
+                    model_id=model_id,
+                    test_name=test_name,
+                    message=(
+                        f"Output is not exactly the integers 1..{len(expected)}: "
+                        "some are missing, extra or out of order"
+                    ),
+                    evidence={
+                        "found_count": len(found),
+                        "first_difference_after": position,
+                        "found_there": found[position : position + 5],
+                    },
+                )
+            )
     if criteria.in_order_integers:
         target = criteria.in_order_integers
         # Integers in [1, target] in emission order must be strictly ascending.
@@ -6399,6 +6472,211 @@ def _score_output(
         )
     )
     return issues
+
+
+def _score_code_blocks(
+    model_id: str, test_name: str, text: str, criteria: SuccessCriteria
+) -> list[Issue]:
+    """Check that generated programs arrived whole and are valid code.
+
+    Parsing is enough to catch code that was cut off, reordered or corrupted.
+    The code is never run: it is untrusted model output.
+    """
+
+    if not (
+        criteria.min_code_blocks
+        or criteria.valid_code_languages
+        or criteria.python_definitions
+    ):
+        return []
+    problems: list[tuple[str, dict[str, object]]] = []
+    blocks = extract_code_blocks(text)
+    if len(blocks) < criteria.min_code_blocks:
+        problems.append(
+            (
+                f"Too few code blocks ({len(blocks)} < {criteria.min_code_blocks})",
+                {"languages": [block.language for block in blocks]},
+            )
+        )
+    if any(not block.closed for block in blocks):
+        problems.append(
+            (
+                "A code block was never closed, so the code is incomplete",
+                {"last_lines": blocks[-1].body.splitlines()[-3:]},
+            )
+        )
+    python = [block for block in blocks if block.language in {"python", "py"}]
+    by_language: dict[str, tuple[list[CodeBlock], Callable[[str], object]]] = {
+        "python": (python, ast.parse),
+        "json": ([b for b in blocks if b.language == "json"], json.loads),
+    }
+    for language in criteria.valid_code_languages:
+        candidates, parse = by_language[language]
+        if not candidates:
+            problems.append((f"No {language} code block in the reply", {}))
+        for block in candidates:
+            try:
+                parse(block.body)
+            except (SyntaxError, ValueError, RecursionError) as error:
+                problems.append(
+                    (f"Generated {language} is not valid code", {"error": str(error)})
+                )
+    if criteria.python_definitions:
+        defined: set[str] = set()
+        for block in python:
+            try:
+                tree = ast.parse(block.body)
+            except (SyntaxError, ValueError, RecursionError):
+                continue
+            defined.update(
+                node.name
+                for node in ast.walk(tree)
+                if isinstance(
+                    node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                )
+            )
+        missing = [name for name in criteria.python_definitions if name not in defined]
+        if missing:
+            problems.append(
+                ("Generated Python is missing requested parts", {"missing": missing})
+            )
+    return [
+        Issue(
+            severity="error",
+            model_id=model_id,
+            test_name=test_name,
+            message=message,
+            evidence=evidence,
+        )
+        for message, evidence in problems
+    ]
+
+
+def _score_chat_delivery(
+    model_id: str,
+    test_name: str,
+    execution: ChatExecution,
+    criteria: SuccessCriteria,
+    *,
+    reply_number: int,
+) -> list[Issue]:
+    """Check how one streamed reply arrived, whatever the model chose to say.
+
+    These are the failures a person sees in a chat window: a reply cut off
+    partway, a long wait before any text, a freeze midway, or a reply stuck
+    repeating itself.
+    """
+
+    issues: list[Issue] = []
+    metrics = execution.metrics
+
+    def fail(message: str, **evidence: object) -> None:
+        issues.append(
+            Issue(
+                severity="error",
+                model_id=model_id,
+                test_name=test_name,
+                message=message,
+                evidence={"reply": reply_number, **evidence},
+            )
+        )
+
+    allowed = criteria.required_finish_reasons
+    if allowed and metrics.finish_reason not in allowed:
+        if metrics.finish_reason is None:
+            message = "Reply stream ended without a finish reason"
+        elif metrics.finish_reason == "length":
+            message = "Reply was cut off by an output limit"
+        else:
+            message = f"Reply ended with {metrics.finish_reason!r}"
+        fail(
+            message,
+            finish_reason=metrics.finish_reason,
+            allowed=allowed,
+            generated_tokens=metrics.skulk_generation_tokens,
+        )
+    if criteria.max_first_byte_s is not None and (
+        metrics.ttft_s is None or metrics.ttft_s > criteria.max_first_byte_s
+    ):
+        fail(
+            "Reply took too long to start",
+            ttft_s=metrics.ttft_s,
+            limit_s=criteria.max_first_byte_s,
+        )
+    if (
+        criteria.max_text_gap_s is not None
+        and metrics.max_text_gap_s is not None
+        and metrics.max_text_gap_s > criteria.max_text_gap_s
+    ):
+        fail(
+            "Reply froze partway through",
+            max_text_gap_s=metrics.max_text_gap_s,
+            limit_s=criteria.max_text_gap_s,
+        )
+    if criteria.forbid_repetition_loop:
+        for channel, text in (
+            ("reply", execution.text),
+            ("reasoning", execution.reasoning_text),
+        ):
+            passage = _repetition_loop(text)
+            if passage is not None:
+                fail(f"The {channel} got stuck repeating itself", passage=passage)
+    return issues
+
+
+def _score_completion_tokens(
+    model_id: str,
+    test_name: str,
+    execution: ChatExecution,
+    criteria: SuccessCriteria,
+) -> list[Issue]:
+    """Require proof that the reply was as long as the test needs it to be."""
+
+    minimum = criteria.min_completion_tokens
+    generated = execution.metrics.skulk_generation_tokens
+    if not minimum or (generated is not None and generated >= minimum):
+        return []
+    if generated is None:
+        message = "Skulk reported no generated token count for this reply"
+    elif execution.metrics.finish_reason == "stop":
+        # Keep this apart from truncation so nobody reads it as a cluster fault.
+        message = (
+            "The model ended its reply early by itself, so this run did not "
+            "exercise a long reply"
+        )
+    else:
+        message = "Reply was shorter than this test requires"
+    return [
+        Issue(
+            severity="error",
+            model_id=model_id,
+            test_name=test_name,
+            message=message,
+            evidence={
+                "generated_tokens": generated,
+                "required_tokens": minimum,
+                "finish_reason": execution.metrics.finish_reason,
+            },
+        )
+    ]
+
+
+def _repetition_loop(text: str) -> str | None:
+    """Return the passage a reply ends up repeating, or ``None``.
+
+    A stuck model repeats one passage until something stops it, so only the end
+    of the text matters. At least five back-to-back copies covering 400
+    characters are required, which ordinary lists, tables and code do not reach.
+    """
+
+    tail = text.rstrip()[-4000:]
+    for period in range(1, len(tail) // 5 + 1):
+        span = max(5 * period, 400)
+        if span > len(tail):
+            continue
+        if tail[-span:-period] == tail[-span + period :]:
+            return tail[-period:]
+    return None
 
 
 def _list_item_count(text: str) -> int:
