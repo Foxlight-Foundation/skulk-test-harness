@@ -132,7 +132,9 @@ class VisionFixture:
         # dashboard run answered exactly that way and was refused.
         for size in (1, 3):
             if len(lines) >= size and answers(lines[-size:]):
-                return not answers(lines[-2 * size : -size])
+                # A repeat may use the other layout, so look for both.
+                earlier = lines[:-size]
+                return not any(answers(earlier[-length:]) for length in (1, 3))
         return False
 
     def write(self, path: Path) -> None:

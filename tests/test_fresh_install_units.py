@@ -2854,6 +2854,15 @@ def test_random_vision_fixture_has_exact_judge_free_contract(tmp_path: Path) -> 
     assert not first.response_format_matches(
         f"{one_fact_per_line}\n{one_fact_per_line}"
     )
+    # A repeat in the other layout is still a repeat, with or without a preamble.
+    one_line = f"{first.code} {first.color} {first.shape}"
+    assert first.response_format_matches(one_line)
+    for repeated in (
+        f"{one_line}\n{one_fact_per_line}",
+        f"{one_fact_per_line}\n{one_line}",
+    ):
+        assert not first.response_format_matches(repeated)
+        assert not first.response_format_matches(f"Preamble\n{repeated}")
     assert not first.response_format_matches(f"{first.code}\n{first.color}")
     assert not first.response_format_matches(
         f"{first.color}\n{first.shape}\n{first.code}"
