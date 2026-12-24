@@ -1378,6 +1378,19 @@ class FreshInstallQualifier:
                 journal.persist()
                 heartbeat.raise_if_failed()
 
+            if fleet.model_store_target is not None:
+                assert fleet.model_store_address is not None
+                with journal.stage(
+                    "configure every member to share the chosen model-store host"
+                ):
+                    _share_model_store_target(
+                        members,
+                        target_name=fleet.model_store_target,
+                        store_address=fleet.model_store_address,
+                    )
+                    journal.persist()
+                    heartbeat.raise_if_failed()
+
             with journal.stage("start fresh Skulk on every member without isolation"):
 
                 def start_member(member: _PhysicalFleetMemberRuntime) -> None:
@@ -4712,6 +4725,92 @@ def _runtime_start_command(
     if target.runtime_isolation_prefix:
         return f"{target.runtime_isolation_prefix} {command}"
     return command
+
+
+_STORE_HOST_LINE = re.compile(r'^(\s*store_host:\s*).*$', re.MULTILINE)
+_STORE_HTTP_HOST_LINE = re.compile(r'^(\s*store_http_host:\s*).*$', re.MULTILINE)
+_STORE_PATH_LINE = re.compile(r'^(\s*store_path:\s*).*$', re.MULTILINE)
+
+
+def shared_model_store_config(
+    generated: str,
+    *,
+    store_host: str,
+    store_address: str,
+    store_path: str,
+) -> str:
+    """Point an installer-written ``skulk.yaml`` at one shared store host.
+
+    The installer makes every fresh node its own bootstrap store and the fleet
+    converges on the elected master's, which can be the member with the least
+    disk. Its generated file tells an operator to set an explicit shared
+    ``store_host`` on every node instead; this applies that edit and nothing
+    else.
+
+    Args:
+        generated: The installer-written configuration text.
+        store_host: Hostname of the member that hosts the store.
+        store_address: Address the other members reach the store at.
+        store_path: Store directory on the hosting member.
+
+    Returns:
+        The configuration with the three store lines replaced.
+
+    Raises:
+        ValueError: The file lacks exactly one of each store line.
+    """
+
+    edited = generated
+    for pattern, value in (
+        (_STORE_HOST_LINE, store_host),
+        (_STORE_HTTP_HOST_LINE, store_address),
+        (_STORE_PATH_LINE, store_path),
+    ):
+        if len(pattern.findall(edited)) != 1:
+            raise ValueError(
+                "installer skulk.yaml does not have exactly one model-store "
+                f"line matching {pattern.pattern!r}"
+            )
+        quoted_value = json.dumps(value)
+        edited = pattern.sub(
+            lambda match, quoted=quoted_value: f"{match.group(1)}{quoted}", edited
+        )
+    return edited
+
+
+def _share_model_store_target(
+    members: list[_PhysicalFleetMemberRuntime],
+    *,
+    target_name: str,
+    store_address: str,
+) -> None:
+    """Make every member's fresh config name ``target_name`` as the store host."""
+
+    target_members = [member for member in members if member.target_name == target_name]
+    if len(target_members) != 1:
+        raise RuntimeError("model_store_target is not exactly one live member")
+    target = target_members[0]
+    assert target.temporary_root is not None
+    store_host = target.controller.run("hostname -s", timeout_s=30).stdout.strip()
+    if not store_host:
+        raise RuntimeError("model-store target reported no hostname")
+    store_path = target.temporary_root + "/home/.skulk/model-store"
+    for member in members:
+        assert member.temporary_root is not None
+        config_path = member.temporary_root + "/home/skulk/skulk.yaml"
+        quoted = shlex.quote(config_path)
+        generated = member.controller.run(f"cat {quoted}", timeout_s=30).stdout
+        edited = shared_model_store_config(
+            generated,
+            store_host=store_host,
+            store_address=store_address,
+            store_path=store_path,
+        )
+        member.controller.run(
+            f"cat > {quoted}.tmp && mv {quoted}.tmp {quoted}",
+            input_text=edited,
+            timeout_s=30,
+        )
 
 
 def _remote_sha256(
