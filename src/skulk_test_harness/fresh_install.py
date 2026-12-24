@@ -3497,6 +3497,8 @@ def _prepare_dashboard_resumption_source(
         or not experience.request_retry_passed
         or not experience.webkit_loaded
         or not experience.webkit_text_chat_passed
+        or experience.chat_page_load is None
+        or not experience.chat_page_load.passed
         or experience.topology_expected_nodes != len(configured_members)
         or experience.topology_visible_nodes >= experience.topology_expected_nodes
     ):

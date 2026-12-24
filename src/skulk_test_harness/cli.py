@@ -20,6 +20,7 @@ from skulk_test_harness import __version__, stability
 from skulk_test_harness import submit as submit_module
 from skulk_test_harness.client import SkulkClient
 from skulk_test_harness.compare import compare, load_reports, select_run_dirs
+from skulk_test_harness.dashboard_qualification import DashboardQualifier
 from skulk_test_harness.fleet_lock import MAIN_SEGMENT, FleetLockStore
 from skulk_test_harness.fresh_install import FreshInstallQualifier
 from skulk_test_harness.goal_parser import parse_goal
@@ -771,6 +772,33 @@ def doctor(config: ConfigPath = Path("skulk-harness.yaml")) -> None:
     console.print(table)
     for issue in issues:
         console.print(f"[yellow]warning[/yellow] {issue.message} {issue.evidence}")
+
+
+@app.command("chat-page")
+def chat_page(
+    model_id: Annotated[
+        str,
+        typer.Option("--model", "-m", help="A text model that is already running."),
+    ],
+    config: ConfigPath = Path("skulk-harness.yaml"),
+) -> None:
+    """Check that the chat page stays usable while a very long reply arrives.
+
+    The reply is scripted in the browser, so the model only has to be running.
+    """
+
+    cfg = load_config(config)
+    evidence = DashboardQualifier(
+        api_base_url=cfg.api_base_url,
+        artifact_directory=cfg.output_dir / "chat-page",
+        poll_interval_s=cfg.poll_interval_s,
+        model_ready_timeout_s=cfg.placement_ready_timeout_s,
+    ).qualify_chat_page(model_id=model_id)
+    console.print_json(evidence.model_dump_json())
+    if not evidence.passed:
+        console.print(f"[red]FAIL[/red] {evidence.message}")
+        raise typer.Exit(code=1)
+    console.print("[green]PASS[/green] The chat page stayed usable.")
 
 
 @steward_app.command("qualify")

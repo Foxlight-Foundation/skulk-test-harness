@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   followed the cluster, and fails when one falls behind and does not catch up
   within a minute. A Skulk 2.6 machine stayed connected and "healthy" for twelve
   hours while ignoring every placement, and no test noticed.
+- `skulk-harness chat-page` checks that the built-in chat page stays usable
+  while a very long reply arrives. It streams one fixed 34,000-character coding
+  reply into the real page, types while it arrives, and fails when the page is
+  unresponsive for more than 10% of the reply, a typical keystroke takes over
+  100 ms, the reply is cut short, or the page sends an output limit. The
+  fresh-install dashboard stage runs it too.
 - The `real-world-chat` test set exercises chat the way a person uses it, and
   sends no output limit: a reply longer than 4096 tokens, a long guide, a whole
   web page, mixed formatting and languages, a question about long pasted text, a
