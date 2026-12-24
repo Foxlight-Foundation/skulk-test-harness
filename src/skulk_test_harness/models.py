@@ -2271,6 +2271,23 @@ class DashboardJourneyOutcome(HarnessBaseModel):
     message: str | None = None
 
 
+class ChatPageLoadEvidence(HarnessBaseModel):
+    """How the built-in chat page coped with one fixed, very long reply."""
+
+    model_id: str
+    duration_s: float = Field(ge=0)
+    #: Share of the reply during which the page could not respond at all.
+    blocked_share: float = Field(ge=0)
+    longest_block_ms: float = Field(ge=0)
+    typing_median_ms: float | None = None
+    typing_worst_ms: float | None = None
+    reply_complete: bool = False
+    #: Whether the page sent ``max_tokens`` with an ordinary message.
+    sent_output_limit: bool | None = None
+    passed: bool = False
+    message: str | None = None
+
+
 class DashboardExperienceEvidence(HarnessBaseModel):
     """Browser evidence for critical dashboard surfaces outside one model turn."""
 
@@ -2283,6 +2300,8 @@ class DashboardExperienceEvidence(HarnessBaseModel):
     request_retry_passed: bool = False
     webkit_loaded: bool = False
     webkit_text_chat_passed: bool = False
+    #: Absent in reports written before this check existed.
+    chat_page_load: ChatPageLoadEvidence | None = None
     passed: bool = False
     message: str | None = None
 

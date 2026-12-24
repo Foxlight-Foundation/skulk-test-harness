@@ -105,8 +105,10 @@ harness:
    requiring the same complete node-identity set;
 9. opens and saves the installer-generated Settings, checks that every node is
    rendered in topology, reloads persisted text/image conversations, injects
-   one failed chat request and proves a retry succeeds, and repeats a text
-   smoke test with Playwright WebKit;
+   one failed chat request and proves a retry succeeds, repeats a text
+   smoke test with Playwright WebKit, and streams one scripted 34,000-character
+   coding reply into the chat page, which must stay responsive and accept typing
+   while it arrives (`skulk-harness chat-page` runs this check alone);
 10. on a target declaring `dashboard_audio`, finds, downloads, and launches its
     TTS and STT models through the dashboard, requires real audio bytes from
     **Speak draft** plus a non-silent PCM duration, verifies the exact model,
