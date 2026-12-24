@@ -93,7 +93,8 @@ class VisionFixture:
         include a bounded explanatory preamble despite the prompt, so accept
         that when the last non-empty line is the exact answer. Reject an
         immediately duplicated final answer while allowing the model to reason
-        about the same attributes earlier in its bounded response. Markdown
+        about the same attributes earlier in its bounded response. One fact per
+        line on the final three lines is the same answer. Markdown
         emphasis, harmless terminal punctuation, and visual grouping inside
         the code remain accepted.
         """
@@ -118,12 +119,23 @@ class VisionFixture:
             r"\s*[`*_\"'.!]*\s*"
         )
         lines = [line for line in response.splitlines() if line.strip()]
-        if not lines or re.fullmatch(pattern, lines[-1], flags=re.IGNORECASE) is None:
-            return False
-        return not (
-            len(lines) > 1
-            and re.fullmatch(pattern, lines[-2], flags=re.IGNORECASE) is not None
-        )
+
+        def answers(block: list[str]) -> bool:
+            return (
+                bool(block)
+                and re.fullmatch(pattern, "\n".join(block), flags=re.IGNORECASE)
+                is not None
+            )
+
+        # The answer is the last line, or the last three lines when the model
+        # puts each fact on its own line (code, then color, then shape); a
+        # dashboard run answered exactly that way and was refused.
+        for size in (1, 3):
+            if len(lines) >= size and answers(lines[-size:]):
+                # A repeat may use the other layout, so look for both.
+                earlier = lines[:-size]
+                return not any(answers(earlier[-length:]) for length in (1, 3))
+        return False
 
     def write(self, path: Path) -> None:
         """Persist the private fixture for later inspection."""
