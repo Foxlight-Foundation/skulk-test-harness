@@ -80,6 +80,14 @@ def test_a_machine_that_cannot_be_asked_is_reported_but_does_not_fail(
     assert issues[0].evidence == {"machines": ["b", "c"]}
 
 
+def test_a_machine_that_stops_answering_is_unchecked_not_behind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    issues = _check(monkeypatch, {"steady": [10], "gone": [9, None]})
+    assert [issue.severity for issue in issues] == ["info"]
+    assert issues[0].evidence == {"machines": ["gone"]}
+
+
 def test_a_refused_question_never_costs_a_finished_run_its_report(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

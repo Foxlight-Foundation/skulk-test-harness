@@ -2763,20 +2763,23 @@ class SkulkClient:
         known = [position for position in positions.values() if position is not None]
         target = max(known, default=-1)
         deadline = time.monotonic() + catch_up_s
-        while True:
-            behind = [
-                owner
-                for owner in owners
-                if (position := positions[owner.node_id]) is not None
-                and position < target
-            ]
-            if not behind or time.monotonic() >= deadline:
-                break
+        waiting = [
+            owner
+            for owner in owners
+            if (position := positions[owner.node_id]) is not None and position < target
+        ]
+        while waiting and time.monotonic() < deadline:
             time.sleep(poll_interval_s)
-            for owner in behind:
-                position = _applied_event_index(owner.base_url)
-                if position is not None:
-                    positions[owner.node_id] = position
+            # Only the latest answer counts. A machine that no longer answers is
+            # unchecked, not proven to be behind.
+            for owner in waiting:
+                positions[owner.node_id] = _applied_event_index(owner.base_url)
+            waiting = [
+                owner
+                for owner in waiting
+                if (position := positions[owner.node_id]) is None or position < target
+            ]
+        behind = [owner for owner in waiting if positions[owner.node_id] is not None]
 
         issues: list[Issue] = []
         if behind:
