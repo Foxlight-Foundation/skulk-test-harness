@@ -3097,6 +3097,103 @@ def test_background_heartbeat_surfaces_unexpected_store_failure() -> None:
     heartbeat.stop()
 
 
+def test_background_heartbeat_rides_out_one_stalled_push() -> None:
+    """One stalled push with most of the TTL left must not end the run."""
+
+    class StallOnceStore(_LeaseStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.current = _held_lease(seconds=3600)
+            self.extend_calls = 0
+
+        def extend(self, *, ttl_s: float | None = None) -> LeaseOutcome:
+            self.extend_calls += 1
+            if self.extend_calls == 1:
+                raise subprocess.TimeoutExpired("git push", 30)
+            return super().extend(ttl_s=3600)
+
+    store = StallOnceStore()
+    heartbeat = AuthoritativeLeaseHeartbeat(
+        store,
+        holder="codex",
+        ttl_s=3600,
+        interval_s=0.001,
+    )
+    heartbeat.start()
+    deadline = time.monotonic() + 1
+    while store.extend_calls < 3 and time.monotonic() < deadline:
+        time.sleep(0.001)
+    heartbeat.stop()
+
+    assert store.extend_calls >= 3
+    heartbeat.raise_if_failed()
+
+
+def test_background_heartbeat_fails_a_stall_too_close_to_expiry() -> None:
+    """A stall is fatal once a retry could not land with margin to spare."""
+
+    class AlwaysStallStore(_LeaseStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.current = _held_lease(seconds=3600)
+
+        def extend(self, *, ttl_s: float | None = None) -> LeaseOutcome:
+            del ttl_s
+            raise subprocess.TimeoutExpired("git push", 30)
+
+    heartbeat = AuthoritativeLeaseHeartbeat(
+        AlwaysStallStore(),
+        holder="codex",
+        ttl_s=3600,
+        interval_s=0.001,
+        expiry_margin_s=3600,
+    )
+    heartbeat.start()
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        try:
+            heartbeat.raise_if_failed()
+        except LeaseHeartbeatError as exception:
+            assert "TimeoutExpired" in str(exception)
+            break
+        time.sleep(0.001)
+    else:
+        pytest.fail("a stall near expiry was not surfaced")
+    heartbeat.stop()
+
+
+def test_lease_expiry_stops_work_while_a_renewal_is_still_blocked() -> None:
+    """A renewal stuck on the network must not hide that the lease ran out."""
+
+    renewing = threading.Event()
+    unblock = threading.Event()
+
+    class BlockedStore(_LeaseStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.current = _held_lease(seconds=1)
+
+        def extend(self, *, ttl_s: float | None = None) -> LeaseOutcome:
+            del ttl_s
+            renewing.set()
+            unblock.wait(10)
+            raise subprocess.TimeoutExpired("git push", 30)
+
+    heartbeat = AuthoritativeLeaseHeartbeat(
+        BlockedStore(), holder="codex", ttl_s=1, interval_s=0.001
+    )
+    heartbeat.start()
+    try:
+        assert renewing.wait(1)
+        heartbeat.raise_if_failed()
+        time.sleep(1.1)
+        with pytest.raises(LeaseHeartbeatError, match="expired before a renewal"):
+            heartbeat.raise_if_failed()
+    finally:
+        unblock.set()
+        heartbeat.stop()
+
+
 def test_emergency_extension_converts_unexpected_store_failure() -> None:
     """Recovery finalizers must receive their typed heartbeat failure."""
 
