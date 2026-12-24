@@ -1,10 +1,13 @@
 """A machine that quietly stops following the cluster must fail the run."""
 
 from collections.abc import Iterator
+from typing import Literal
 
 import pytest
+from typer.testing import CliRunner
 
 from skulk_test_harness import client as client_module
+from skulk_test_harness.cli import app
 from skulk_test_harness.client import ClusterApiOwner, SkulkApiError, SkulkClient
 from skulk_test_harness.models import Issue
 
@@ -89,3 +92,28 @@ def test_a_refused_question_never_costs_a_finished_run_its_report(
     assert [issue.severity for issue in client.detect_machines_out_of_step()] == [
         "warning"
     ]
+
+
+@pytest.mark.parametrize(("severity", "status"), [("error", 1), ("warning", 0)])
+def test_doctor_exits_with_an_error_when_a_machine_stays_behind(
+    monkeypatch: pytest.MonkeyPatch, severity: Literal["error", "warning"], status: int
+) -> None:
+    issue = Issue(severity=severity, message="one stopped following it")
+    empty: dict[str, object] = {}
+    for name, answer in {
+        "get_node_id": "node",
+        "get_state": empty,
+        "list_models": [],
+        "detect_runner_state_drift": [],
+        "detect_machines_out_of_step": [issue],
+    }.items():
+
+        def reply(_client: SkulkClient, answer: object = answer) -> object:
+            return list(answer) if isinstance(answer, list) else answer
+
+        monkeypatch.setattr(SkulkClient, name, reply)
+
+    result = CliRunner().invoke(app, ["doctor"])
+
+    assert result.exit_code == status
+    assert f"{severity} one stopped following it" in result.output
