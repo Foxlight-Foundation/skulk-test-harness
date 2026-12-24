@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The `real-world-chat` test set exercises chat the way a person uses it, and
+  sends no output limit: a reply longer than 4096 tokens, a long guide, a whole
+  web page, mixed formatting and languages, a question about long pasted text, a
+  six-turn conversation, and thinking followed by an answer. Every other set
+  sends `max_tokens`, so none of them could see Skulk's own default cut a reply
+  short. The E2E battery and its fresh-fleet variant run it on one MLX model and
+  one llama-server model.
+- `omit_max_tokens` and `conversation` for ordinary text tests, and the checks
+  `required_finish_reasons`, `min_completion_tokens`, `max_text_gap_s` and
+  `forbid_repetition_loop`. `max_first_byte_s` now applies to chat too. Chat
+  results record `finish_reason` and `max_text_gap_s`.
 - `image_generation` and `image_edit` test kinds cover Skulk's image
   endpoints: a generation must return PNGs of exactly the requested size, an
   edit must return valid PNGs, and every image is saved as an artifact. The

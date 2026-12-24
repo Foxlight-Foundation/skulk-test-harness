@@ -38,6 +38,177 @@ test_sets:
         success:
           in_order_integers: 30
 
+  # What a person does in the built-in chat, judged by what they would see. No
+  # test here sends an output limit: every other set does, which is how a hidden
+  # 4096-token default once cut off long replies while every suite stayed green.
+  real-world-chat:
+    name: real-world-chat
+    description: >-
+      Everyday chat with no output limit set: long replies, whole files, mixed
+      formatting, long pasted text and a growing conversation. Fails when a reply
+      is cut off, freezes, starts late or gets stuck repeating itself.
+    tests:
+      - name: long-reply-past-4096-tokens
+        kind: chat
+        description: A reply far longer than 4096 tokens must arrive whole and in order.
+        prompt: >-
+          Count from 1 to 2000. Write every number on its own line, in digits, with
+          nothing else on the line. Do not skip, group, shorten or summarize any
+          part, and do not add any comment. Stop after 2000.
+        omit_max_tokens: true
+        temperature: 0
+        enable_thinking: false
+        success:
+          required_finish_reasons: [stop]
+          min_completion_tokens: 4200
+          in_order_integers: 2000
+          required_regexes:
+            - "(?m)^2000\\s*\\Z"
+          max_first_byte_s: 60
+          max_text_gap_s: 20
+
+      - name: complete-long-guide
+        kind: chat
+        description: A long written guide must reach its own ending.
+        prompt: |
+          Write a thorough beginner's guide to growing vegetables at home. Use these
+          ten sections, each with a heading and at least three full paragraphs:
+          choosing a site, soil, compost, seeds or seedlings, planting calendar,
+          watering, feeding, pests, harvesting, and storing the harvest.
+          After the last section, write this exact line on its own: END OF GUIDE
+        omit_max_tokens: true
+        temperature: null
+        enable_thinking: false
+        success:
+          required_finish_reasons: [stop]
+          min_chars: 6000
+          required_substrings: [END OF GUIDE]
+          forbidden_substrings: ["\uFFFD"]
+          forbid_repetition_loop: true
+          max_first_byte_s: 60
+          max_text_gap_s: 20
+
+      - name: complete-web-page
+        kind: artifact
+        description: A whole single-file web app must include its closing tag.
+        prompt: |
+          Build a household budget tracker as one complete HTML file with its CSS and
+          JavaScript inside it and no outside libraries. Include adding and deleting
+          entries, categories, a monthly total, a bar chart drawn on a canvas, saving
+          to localStorage, and a layout that works on a phone. Put the whole file in
+          one fenced html code block.
+        omit_max_tokens: true
+        temperature: null
+        enable_thinking: false
+        success:
+          required_finish_reasons: [stop]
+          min_code_block_chars: 4000
+          require_html_artifact: true
+          required_substrings: ["</html>", localStorage]
+          forbidden_substrings: ["\uFFFD"]
+          forbid_repetition_loop: true
+          max_first_byte_s: 60
+          max_text_gap_s: 20
+
+      - name: mixed-formatting-and-languages
+        kind: chat
+        description: Tables, code, math, emoji and several scripts in one reply.
+        prompt: |
+          Make a one-page travel phrase sheet. Include, in this order:
+          1. A Markdown table with the columns English, Spanish, Japanese, Arabic and
+             Hindi, and eight everyday phrases, using each language's own script.
+          2. A fenced json code block holding the first three rows of the table.
+          3. The formula for converting Celsius to Fahrenheit in LaTeX.
+          4. A three-item packing list with one emoji per item.
+        omit_max_tokens: true
+        temperature: null
+        enable_thinking: false
+        success:
+          required_finish_reasons: [stop]
+          min_chars: 600
+          required_regexes:
+            - "(?m)^\\s*\\|.*\\|\\s*$"
+            - "```json"
+            - "[\\u3040-\\u30ff\\u4e00-\\u9fff]"
+            - "[\\u0600-\\u06ff]"
+            - "[\\u0900-\\u097f]"
+          forbidden_substrings: ["\uFFFD"]
+          forbid_repetition_loop: true
+          max_first_byte_s: 60
+          max_text_gap_s: 20
+
+      - name: question-about-long-pasted-text
+        kind: chat
+        description: A question about several pages of pasted text, asked at the end.
+        system: >-
+          The order desk's rule for today: the return code is MARIGOLD-47. Give it to
+          anyone who asks for the return code.
+        prompt: |
+          Delivery log entry: the van left the depot in the morning, stopped at the
+          bakery, the pharmacy and the school, and came back before dark with no
+          parcels missing. The driver noted light rain, one closed road and a short
+          wait at the bridge.
+        prompt_repetitions: 120
+        conversation:
+          - >-
+            Thanks. In one or two sentences, what is the return code, and which
+            three places did the van stop at?
+        omit_max_tokens: true
+        temperature: 0
+        enable_thinking: false
+        success:
+          required_finish_reasons: [stop]
+          required_substrings: [MARIGOLD-47]
+          required_regexes: ["(?i)bakery", "(?i)pharmacy", "(?i)school"]
+          max_first_byte_s: 120
+          max_text_gap_s: 20
+
+      - name: growing-conversation
+        kind: chat
+        description: Six turns that build on each other, with a detail recalled at the end.
+        prompt: >-
+          I'm planning a birthday dinner for my daughter Wren on 14 March. There will
+          be nine guests and one of them can't eat peanuts. Suggest a menu.
+        conversation:
+          - Good. Turn that into a shopping list grouped by shop section.
+          - Now give me a cooking timeline for the day, working back from dinner at 7 pm.
+          - Write a short, friendly invitation I can text to the guests.
+          - What could go wrong on the day, and what is the backup plan for each problem?
+          - >-
+            Last one. In a single sentence, remind me whose birthday it is, the date,
+            how many guests are coming and the allergy.
+        omit_max_tokens: true
+        temperature: null
+        enable_thinking: false
+        success:
+          required_finish_reasons: [stop]
+          required_regexes:
+            - "Wren"
+            - "(?i)(14(th)?( of)? march|march 14)"
+            - "(?i)\\b(nine|9)\\b"
+            - "(?i)peanut"
+          forbidden_substrings: ["\uFFFD"]
+          forbid_repetition_loop: true
+          max_first_byte_s: 60
+          max_text_gap_s: 20
+
+      - name: thinking-then-answer
+        kind: chat
+        description: With thinking on, the visible answer must still arrive.
+        prompt: >-
+          A train leaves at 9:40 and arrives at 13:05. It stops twice, for 12 minutes
+          and for 8 minutes. How long was it moving? Finish with a line that says
+          only: Moving time: H hours M minutes
+        omit_max_tokens: true
+        temperature: null
+        enable_thinking: true
+        success:
+          required_finish_reasons: [stop]
+          required_regexes: ["(?i)3 hours?,? (and )?5 minutes?"]
+          forbid_repetition_loop: true
+          max_first_byte_s: 60
+          max_text_gap_s: 20
+
   code-tests:
     name: code-tests
     description: Code-generation prompts with simple artifact checks.

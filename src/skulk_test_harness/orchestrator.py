@@ -1467,39 +1467,62 @@ class HarnessRunner:
             if test.enable_thinking is not None
             else thinking_default
         )
-        try:
-            execution = client.stream_chat(
-                model_id=model_id,
-                messages=messages,
-                max_tokens=test.max_tokens,
-                temperature=test.temperature,
-                top_p=test.top_p,
-                enable_thinking=enable_thinking,
-                reasoning_effort=test.reasoning_effort,
-                tools=test.tools,
-                tool_choice=test.tool_choice,
-                parallel_tool_calls=test.parallel_tool_calls,
-                top_logprobs=test.top_logprobs,
+        max_tokens = None if test.omit_max_tokens else test.max_tokens
+        delivery_issues: list[Issue] = []
+        followups = iter(test.conversation)
+        reply_number = 1
+        while True:
+            try:
+                execution = client.stream_chat(
+                    model_id=model_id,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=test.temperature,
+                    top_p=test.top_p,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=test.reasoning_effort,
+                    tools=test.tools,
+                    tool_choice=test.tool_choice,
+                    parallel_tool_calls=test.parallel_tool_calls,
+                    top_logprobs=test.top_logprobs,
+                )
+            except SkulkApiError as exc:
+                issue = Issue(
+                    severity="error",
+                    model_id=model_id,
+                    test_name=test.name,
+                    message="Generation request failed",
+                    evidence={"error": str(exc), "reply": reply_number},
+                )
+                return TestResult(
+                    model_id=model_id,
+                    test_name=test.name,
+                    repetition=repetition,
+                    passed=False,
+                    output_text="",
+                    reasoning_text="",
+                    tool_calls=[],
+                    metrics=_empty_metrics(),
+                    issues=[*delivery_issues, issue],
+                )
+            delivery_issues.extend(
+                _score_chat_delivery(
+                    model_id,
+                    test.name,
+                    execution,
+                    test.success,
+                    reply_number=reply_number,
+                )
             )
-        except SkulkApiError as exc:
-            issue = Issue(
-                severity="error",
-                model_id=model_id,
-                test_name=test.name,
-                message="Generation request failed",
-                evidence={"error": str(exc)},
-            )
-            return TestResult(
-                model_id=model_id,
-                test_name=test.name,
-                repetition=repetition,
-                passed=False,
-                output_text="",
-                reasoning_text="",
-                tool_calls=[],
-                metrics=_empty_metrics(),
-                issues=[issue],
-            )
+            followup = next(followups, None)
+            if followup is None:
+                break
+            messages = [
+                *messages,
+                {"role": "assistant", "content": execution.text},
+                {"role": "user", "content": followup},
+            ]
+            reply_number += 1
 
         roundtrip_issues: list[Issue] = []
         scored_execution = execution
@@ -1517,7 +1540,7 @@ class HarnessRunner:
                     scored_execution = client.stream_chat(
                         model_id=model_id,
                         messages=roundtrip_messages,
-                        max_tokens=test.max_tokens,
+                        max_tokens=max_tokens,
                         temperature=test.temperature,
                         top_p=test.top_p,
                         enable_thinking=test.enable_thinking,
@@ -1545,6 +1568,22 @@ class HarnessRunner:
             wall_tps=scored_execution.metrics.wall_tps,
         )
         issues.extend(roundtrip_issues)
+        issues.extend(delivery_issues)
+        if scored_execution is not execution:
+            issues.extend(
+                _score_chat_delivery(
+                    model_id,
+                    test.name,
+                    scored_execution,
+                    test.success.model_copy(update={"min_completion_tokens": 0}),
+                    reply_number=reply_number + 1,
+                )
+            )
+        issues.extend(
+            _score_completion_tokens(
+                model_id, test.name, scored_execution, test.success
+            )
+        )
         artifact_path = _artifact_path(
             artifact_dir, model_id, test, repetition, execution
         )
@@ -6399,6 +6438,133 @@ def _score_output(
         )
     )
     return issues
+
+
+def _score_chat_delivery(
+    model_id: str,
+    test_name: str,
+    execution: ChatExecution,
+    criteria: SuccessCriteria,
+    *,
+    reply_number: int,
+) -> list[Issue]:
+    """Check how one streamed reply arrived, whatever the model chose to say.
+
+    These are the failures a person sees in a chat window: a reply cut off
+    partway, a long wait before any text, a freeze midway, or a reply stuck
+    repeating itself.
+    """
+
+    issues: list[Issue] = []
+    metrics = execution.metrics
+
+    def fail(message: str, **evidence: object) -> None:
+        issues.append(
+            Issue(
+                severity="error",
+                model_id=model_id,
+                test_name=test_name,
+                message=message,
+                evidence={"reply": reply_number, **evidence},
+            )
+        )
+
+    allowed = criteria.required_finish_reasons
+    if allowed and metrics.finish_reason not in allowed:
+        if metrics.finish_reason is None:
+            message = "Reply stream ended without a finish reason"
+        elif metrics.finish_reason == "length":
+            message = "Reply was cut off by an output limit"
+        else:
+            message = f"Reply ended with {metrics.finish_reason!r}"
+        fail(
+            message,
+            finish_reason=metrics.finish_reason,
+            allowed=allowed,
+            generated_tokens=metrics.skulk_generation_tokens,
+        )
+    if criteria.max_first_byte_s is not None and (
+        metrics.ttft_s is None or metrics.ttft_s > criteria.max_first_byte_s
+    ):
+        fail(
+            "Reply took too long to start",
+            ttft_s=metrics.ttft_s,
+            limit_s=criteria.max_first_byte_s,
+        )
+    if (
+        criteria.max_text_gap_s is not None
+        and metrics.max_text_gap_s is not None
+        and metrics.max_text_gap_s > criteria.max_text_gap_s
+    ):
+        fail(
+            "Reply froze partway through",
+            max_text_gap_s=metrics.max_text_gap_s,
+            limit_s=criteria.max_text_gap_s,
+        )
+    if criteria.forbid_repetition_loop:
+        for channel, text in (
+            ("reply", execution.text),
+            ("reasoning", execution.reasoning_text),
+        ):
+            passage = _repetition_loop(text)
+            if passage is not None:
+                fail(f"The {channel} got stuck repeating itself", passage=passage)
+    return issues
+
+
+def _score_completion_tokens(
+    model_id: str,
+    test_name: str,
+    execution: ChatExecution,
+    criteria: SuccessCriteria,
+) -> list[Issue]:
+    """Require proof that the reply was as long as the test needs it to be."""
+
+    minimum = criteria.min_completion_tokens
+    generated = execution.metrics.skulk_generation_tokens
+    if not minimum or (generated is not None and generated >= minimum):
+        return []
+    if generated is None:
+        message = "Skulk reported no generated token count for this reply"
+    elif execution.metrics.finish_reason == "stop":
+        # Keep this apart from truncation so nobody reads it as a cluster fault.
+        message = (
+            "The model ended its reply early by itself, so this run did not "
+            "exercise a long reply"
+        )
+    else:
+        message = "Reply was shorter than this test requires"
+    return [
+        Issue(
+            severity="error",
+            model_id=model_id,
+            test_name=test_name,
+            message=message,
+            evidence={
+                "generated_tokens": generated,
+                "required_tokens": minimum,
+                "finish_reason": execution.metrics.finish_reason,
+            },
+        )
+    ]
+
+
+def _repetition_loop(text: str) -> str | None:
+    """Return the passage a reply ends up repeating, or ``None``.
+
+    A stuck model repeats one passage until something stops it, so only the end
+    of the text matters. At least five back-to-back copies covering 400
+    characters are required, which ordinary lists, tables and code do not reach.
+    """
+
+    tail = text.rstrip()[-4000:]
+    for period in range(1, len(tail) // 5 + 1):
+        span = max(5 * period, 400)
+        if span > len(tail):
+            continue
+        if tail[-span:-period] == tail[-span + period :]:
+            return tail[-period:]
+    return None
 
 
 def _list_item_count(text: str) -> int:

@@ -64,6 +64,8 @@ Each map key must match the test set's `name`.
 | `system` | Optional system message |
 | `prompt` | Main user prompt |
 | `max_tokens` | Output token budget for chat and TTS; for realtime conversation and Fabric-chain tests, bounds the automatic chat response before TTS |
+| `omit_max_tokens` | Send no output limit, so Skulk's own default applies, as in the built-in chat. `max_tokens` is ignored. `chat`, `code`, `artifact` and `tool` tests only |
+| `conversation` | Further user messages, sent one at a time after `prompt` with the whole conversation so far. Finish reason, first-text, pause and repetition checks apply to every reply; other checks apply to the last |
 | `temperature` | Sampling temperature for chat and TTS requests |
 | `top_p` | Optional nucleus sampling value for chat and TTS requests |
 | `enable_thinking` | Optional reasoning toggle; also controls automatic chat reasoning in realtime conversation and Fabric-chain tests |
@@ -154,6 +156,10 @@ Each map key must match the test set's `name`.
 | `max_word_error_rate` | Maximum STT word error rate against the source prompt for `speech_roundtrip` |
 | `min_stream_chunks` | Minimum streamed response chunk count |
 | `max_first_byte_s` | Optional maximum time to first streamed byte/token |
+| `required_finish_reasons` | For chat, the finish reasons every reply may end with. `[stop]` fails a reply that was cut off (`length`) or a stream that ended without a reason |
+| `min_completion_tokens` | Minimum generated tokens reported by Skulk for the scored reply |
+| `max_text_gap_s` | For chat, the longest allowed pause between two pieces of streamed text |
+| `forbid_repetition_loop` | For chat, fail a reply that ends up repeating one passage |
 | `min_stream_span_s` | Minimum elapsed seconds between first and last streamed chunks |
 | `min_transcript_deltas` | Minimum incremental transcript events before the realtime final transcript |
 
@@ -162,6 +168,7 @@ Each map key must match the test set's `name`.
 | Name | Purpose |
 | --- | --- |
 | `chat-tests` | General chat sanity |
+| `real-world-chat` | Everyday chat with no output limit: long replies, whole files, mixed languages, long pasted text and a growing conversation |
 | `code-tests` | Code generation checks |
 | `tool-tests` | Tool-call coverage with static mocks |
 | `throughput` | Sustained decode throughput smoke |

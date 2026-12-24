@@ -43,6 +43,8 @@ TestKind = Literal[
     "image_generation",
     "image_edit",
 ]
+# Kinds that run as one plain streamed chat request, with no runner of their own.
+ORDINARY_TEXT_KINDS: frozenset[str] = frozenset({"chat", "code", "artifact", "tool"})
 RunMode = Literal["plan", "execute"]
 IssueSeverity = Literal["info", "warning", "error"]
 FreshInstallProfile = Literal["candidate", "shipping"]
@@ -971,6 +973,39 @@ class SuccessCriteria(HarnessBaseModel):
     required_regexes: list[str] = Field(default_factory=list)
     expected_tool_calls: list["ExpectedToolCall"] = Field(default_factory=list)
     require_html_artifact: bool = False
+    required_finish_reasons: list[str] = Field(
+        default_factory=list,
+        description=(
+            "For chat tests, the finish reasons every reply may end with. Use "
+            "['stop'] to require a reply that finished on its own: a reply cut "
+            "off by an output limit ends with 'length' and fails, and so does a "
+            "stream that ends without saying why."
+        ),
+    )
+    min_completion_tokens: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "When > 0, require Skulk to report at least this many generated "
+            "tokens for the scored reply. Set it above a suspected output cap to "
+            "prove that a long reply really passed it."
+        ),
+    )
+    max_text_gap_s: float | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "For chat tests, the longest allowed pause between two pieces of "
+            "streamed text after the first. Catches replies that freeze midway."
+        ),
+    )
+    forbid_repetition_loop: bool = Field(
+        default=False,
+        description=(
+            "For chat tests, fail a reply that gets stuck repeating the same "
+            "passage. Leave off for prompts that ask for repetition."
+        ),
+    )
     require_logprobs: bool = Field(
         default=False,
         description=(
@@ -1135,6 +1170,23 @@ class PromptTest(HarnessBaseModel):
     system: str | None = None
     prompt: str
     max_tokens: int = Field(default=512, ge=1)
+    omit_max_tokens: bool = Field(
+        default=False,
+        description=(
+            "Send no output limit at all, so Skulk's own default applies, as it "
+            "does for a person using the built-in chat. max_tokens is ignored. "
+            "Only for ordinary text tests (chat, code, artifact, tool)."
+        ),
+    )
+    conversation: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Further user messages, sent one at a time after prompt with the "
+            "whole conversation so far. Finish reason, first-text, pause and "
+            "repetition checks apply to every reply; the other checks apply to "
+            "the last one. Only for ordinary text tests without tools."
+        ),
+    )
     temperature: float | None = Field(default=0.2, ge=0)
     top_p: float | None = Field(default=None, ge=0, le=1)
     enable_thinking: bool | None = None
@@ -1555,6 +1607,31 @@ class PromptTest(HarnessBaseModel):
         return self
 
     @model_validator(mode="after")
+    def _validate_ordinary_chat_options(self) -> "PromptTest":
+        """Refuse chat-only options on kinds whose runners would ignore them."""
+
+        ordinary = self.kind in ORDINARY_TEXT_KINDS
+        if (self.omit_max_tokens or self.conversation) and not ordinary:
+            raise ValueError(
+                "omit_max_tokens and conversation require an ordinary text test "
+                f"kind ({', '.join(sorted(ORDINARY_TEXT_KINDS))})"
+            )
+        if self.conversation and (self.tools or self.tool_mocks):
+            raise ValueError("conversation cannot be combined with tools")
+        criteria = self.success
+        if not ordinary and (
+            criteria.required_finish_reasons
+            or criteria.min_completion_tokens
+            or criteria.max_text_gap_s is not None
+            or criteria.forbid_repetition_loop
+        ):
+            raise ValueError(
+                "finish reason, completion token, text gap and repetition checks "
+                "require an ordinary text test kind"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_concurrency_contract(self) -> "PromptTest":
         """Require complete, concurrent-only throughput comparison settings."""
 
@@ -1759,6 +1836,18 @@ class GenerationMetrics(HarnessBaseModel):
     skulk_generation_tps: float | None = None
     skulk_prompt_tokens: int | None = None
     skulk_generation_tokens: int | None = None
+    finish_reason: str | None = Field(
+        default=None,
+        description="Why the streamed chat reply ended, as reported by Skulk.",
+    )
+    max_text_gap_s: float | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Longest pause between two pieces of streamed chat text, excluding "
+            "the wait for the first."
+        ),
+    )
     serving_batches: bool | None = Field(
         default=None,
         description=(

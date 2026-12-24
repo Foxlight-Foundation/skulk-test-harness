@@ -500,7 +500,7 @@ def _chat_completion_payload(
     *,
     model_id: str,
     messages: list[dict[str, object]],
-    max_tokens: int,
+    max_tokens: int | None,
     temperature: float | None,
     top_p: float | None,
     enable_thinking: bool | None,
@@ -513,15 +513,17 @@ def _chat_completion_payload(
     """Build one streaming `/v1/chat/completions` request body.
 
     Shared by the synchronous client and the async concurrent-benchmark driver
-    so both request exactly the same generation options.
+    so both request exactly the same generation options. ``max_tokens=None``
+    leaves the field out, so the server's own default output limit applies.
     """
 
     payload: dict[str, object] = {
         "model": model_id,
         "messages": messages,
         "stream": True,
-        "max_tokens": max_tokens,
     }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
     if temperature is not None:
         payload["temperature"] = temperature
     if top_p is not None:
@@ -557,6 +559,9 @@ class _ChatStreamParser:
         self._cancel_after_chunks = cancel_after_chunks
         self._start = time.monotonic()
         self._first_token_at: float | None = None
+        self._last_text_at: float | None = None
+        self._max_text_gap_s: float | None = None
+        self._finish_reason: str | None = None
         self._output_parts: list[str] = []
         self._reasoning_parts: list[str] = []
         self._tool_calls: list[ToolCallRecord] = []
@@ -598,10 +603,17 @@ class _ChatStreamParser:
         self._logprob_tokens += event_logprobs
         self._top_logprob_tokens += event_top_logprobs
         content, reasoning, event_tool_calls = _extract_stream_delta(event)
+        self._finish_reason = _extract_finish_reason(event) or self._finish_reason
         text_for_timing = content or reasoning
         if text_for_timing:
+            now = time.monotonic()
             if self._first_token_at is None:
-                self._first_token_at = time.monotonic()
+                self._first_token_at = now
+            if self._last_text_at is not None:
+                self._max_text_gap_s = max(
+                    self._max_text_gap_s or 0.0, now - self._last_text_at
+                )
+            self._last_text_at = now
             self._chunks += 1
         if event_tool_calls and self._first_token_at is None:
             self._first_token_at = time.monotonic()
@@ -641,6 +653,8 @@ class _ChatStreamParser:
             chunks=self._chunks,
             approx_output_tokens=approx_tokens,
             wall_tps=wall_tps,
+            finish_reason=self._finish_reason,
+            max_text_gap_s=self._max_text_gap_s,
         )
         if isinstance(self._stream_stats, dict):
             metrics = metrics.model_copy(
@@ -1595,7 +1609,7 @@ class SkulkClient:
         *,
         model_id: str,
         messages: list[dict[str, object]],
-        max_tokens: int,
+        max_tokens: int | None,
         temperature: float | None,
         top_p: float | None,
         enable_thinking: bool | None = None,
@@ -1606,7 +1620,11 @@ class SkulkClient:
         top_logprobs: int | None = None,
         cancel_after_chunks: int | None = None,
     ) -> ChatExecution:
-        """Run one streaming chat completion and measure wall-clock metrics."""
+        """Run one streaming chat completion and measure wall-clock metrics.
+
+        ``max_tokens=None`` omits the output limit from the request, as a chat
+        client that sets no limit does.
+        """
 
         payload = _chat_completion_payload(
             model_id=model_id,
@@ -2843,6 +2861,19 @@ def _extract_stream_delta(
         reasoning if isinstance(reasoning, str) else "",
         _tool_call_records(delta.get("tool_calls")),
     )
+
+
+def _extract_finish_reason(event: dict[str, object]) -> str | None:
+    """Return why the first choice ended, or ``None`` before its last chunk."""
+
+    choices = event.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    first = choices[0]
+    if not isinstance(first, dict):
+        return None
+    reason = first.get("finish_reason")
+    return reason if isinstance(reason, str) else None
 
 
 def _extract_stream_logprobs(event: dict[str, object]) -> tuple[int, int]:

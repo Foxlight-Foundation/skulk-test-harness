@@ -5,6 +5,18 @@ model_sets:
     models:
       - mlx-community/Qwen3.5-9B-MLX-4bit
 
+  real-world-mlx:
+    name: real-world-mlx
+    description: One everyday MLX chat model for the real-world-chat tests.
+    models:
+      - mlx-community/Qwen3.5-9B-4bit
+
+  real-world-gguf:
+    name: real-world-gguf
+    description: One everyday llama-server chat model for the real-world-chat tests.
+    models:
+      - unsloth/Qwen3.5-9B-MTP-GGUF
+
   qwen35-small:
     name: qwen35-small
     description: Qwen 3.5 small models useful for MTP and fast loop checks.
