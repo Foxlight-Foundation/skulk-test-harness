@@ -32,3 +32,9 @@ cluster_nodes: {}
 #   branch: main
 #   path: coordination/fleet-lock.json
 #   default_ttl_s: 1800
+#   # Optional: leases per machine that last as long as one job (`fleet run`).
+#   machine_leases:
+#     machines:
+#       machine-a: { memory_gb: 128, critical: true }
+#       machine-b: { memory_gb: 64 }
+#     legacy_segments: { left: [machine-a], right: [machine-b] }

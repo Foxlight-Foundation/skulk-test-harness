@@ -232,3 +232,9 @@ declared member, starts their temporary installations with normal networking,
 and requires that exact topology to form. Legacy one-node diagnostic targets
 still require paired reversible isolation commands. Mixing the two modes is
 rejected by configuration validation.
+
+## Shared fleet leases
+
+`fleet_lock`, and `fleet_lock.machine_leases` inside it, are optional and matter
+only when several operators share machines. The
+[fleet coordination guide](../guides/fleet-coordination.md) describes every key.

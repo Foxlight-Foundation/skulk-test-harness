@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `skulk-harness fleet run` leases only the machines one command needs, for
+  exactly as long as it runs. Test jobs share a machine while their declared
+  memory fits; exclusive jobs share with nobody; others wait in line. A job
+  whose supervisor dies or loses the network is stopped before anyone else may
+  take its machines. `fleet stop`, `fleet installed` and `fleet reserve` go with
+  it, and `fleet status` shows every machine. The older `fleet acquire` leases
+  keep working, and the two kinds refuse to overlap. All of it is off until
+  `fleet_lock.machine_leases` is configured.
 - Every executed run, and `doctor`, now asks each machine directly how far it has
   followed the cluster, and fails when one falls behind and does not catch up
   within a minute. A Skulk 2.6 machine stayed connected and "healthy" for twelve

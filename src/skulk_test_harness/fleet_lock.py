@@ -12,6 +12,10 @@ race: git's own atomic ref update is the compare-and-swap. A TTL
 (``expires_at``) is the safety valve so a crashed run that never releases cannot
 wedge the fleet forever, since a lock past its expiry is treated as free.
 
+Where ``fleet_lock.machine_leases`` is configured, these leases and the
+per-machine ones in ``machine_leases`` refuse to overlap, so both can be in use
+while operators move from one to the other.
+
 The lease is opt-in. With no ``fleet_lock`` config the store is never
 constructed, so community users of the public harness are unaffected.
 """
@@ -20,20 +24,27 @@ from __future__ import annotations
 
 import fcntl
 import json
+import os
 import re
 import subprocess
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from skulk_test_harness.git_command import run_git
+from skulk_test_harness.machine_leases import (
+    JOB_ENVIRONMENT_VARIABLE,
+    CoordinationUnavailableError,
+    LeaseTimings,
+    MachineLeaseStore,
+)
 from skulk_test_harness.models import FleetLock
 
-_GIT_OPERATION_TIMEOUT_S = 30.0
 _GIT_FETCH_RETRY_DELAYS_S = (1.0, 3.0)
 
 
@@ -61,7 +72,7 @@ def _parse_iso(value: str | None) -> datetime | None:
     return parsed
 
 
-def _default_cache_dir() -> Path:
+def default_cache_dir() -> Path:
     """Default clone location for the coordination repo."""
 
     return Path.home() / ".cache" / "skulk-test-harness" / "fleet-lock"
@@ -178,8 +189,12 @@ class FleetLockStore:
         self._config = config
         self._segment = segment
         self._lock_path = segment_lock_path(config.path, segment)
-        self._dir = (config.cache_dir or _default_cache_dir()).expanduser()
+        self._dir = (config.cache_dir or default_cache_dir()).expanduser()
         self._local_lock_path = self._dir.parent / f".{self._dir.name}.lock"
+        # Kept, because it remembers which jobs it has already seen standing still.
+        self._machine_store = (
+            MachineLeaseStore(config, LeaseTimings()) if config.machine_leases else None
+        )
 
     @contextmanager
     def _local_cache_lock(self) -> Iterator[None]:
@@ -205,41 +220,30 @@ class FleetLockStore:
     def _git(
         self, *args: str, check: bool = True
     ) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["git", *args],
-            cwd=self._dir,
-            check=check,
-            capture_output=True,
-            text=True,
-            timeout=_GIT_OPERATION_TIMEOUT_S,
-        )
+        return run_git(*args, cwd=self._dir, check=check)
 
     def _ensure_clone(self) -> None:
         """Ensure a clean clone at the remote branch tip."""
 
         if (self._dir / ".git").is_dir():
+            # The caller owns the cache lock, so an index lock found here was
+            # left by a process that was killed. Git would never remove it.
+            (self._dir / ".git" / "index.lock").unlink(missing_ok=True)
             self._fetch_authoritative_branch()
             self._git(
                 "reset", "--quiet", "--hard", f"origin/{self._config.branch}"
             )
             return
         self._dir.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [
-                "git",
-                "clone",
-                "--quiet",
-                "--depth",
-                "1",
-                "--branch",
-                self._config.branch,
-                self._config.remote,
-                str(self._dir),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=_GIT_OPERATION_TIMEOUT_S,
+        run_git(
+            "clone",
+            "--quiet",
+            "--depth",
+            "1",
+            "--branch",
+            self._config.branch,
+            self._config.remote,
+            str(self._dir),
         )
 
     def _fetch_authoritative_branch(self) -> None:
@@ -335,6 +339,58 @@ class FleetLockStore:
         with self._local_cache_lock():
             return self._read_unlocked()
 
+    def read_every_segment(self) -> dict[str, FleetLease]:
+        """Fetch the lease of every segment that has a lock file."""
+
+        with self._local_cache_lock():
+            self._ensure_clone()
+            base = Path(self._config.path)
+            prefix = base.name.removesuffix(".json")
+            leases: dict[str, FleetLease] = {}
+            for file in sorted((self._dir / base.parent).glob(f"{prefix}*")):
+                middle = file.name.removeprefix(prefix).removesuffix(".json")
+                segment = middle.removeprefix(".") or MAIN_SEGMENT
+                if (
+                    SEGMENT_NAME_PATTERN.match(segment)
+                    and Path(segment_lock_path(base.name, segment)).name == file.name
+                ):
+                    leases[segment] = FleetLease.model_validate_json(file.read_text())
+            return leases
+
+    def _machine_lease_conflict(self) -> str | None:
+        """Describe live per-machine leases on this segment's machines.
+
+        A job started by ``fleet run`` may take a segment lease itself, so its
+        own lease does not count.
+        """
+
+        leases = self._config.machine_leases
+        if leases is None or self._machine_store is None:
+            return None
+        return self._machine_store.overlapping(
+            leases.segment_machines(self._segment),
+            ignore_job=os.environ.get(JOB_ENVIRONMENT_VARIABLE),
+        )
+
+    def _withdraw_if_overlapping(self, outcome: LeaseOutcome) -> LeaseOutcome:
+        """Give a freshly written lease back when a per-machine lease overlaps.
+
+        The two kinds of lease have no common compare-and-swap. Each side
+        writes first and looks second, so one of two simultaneous claims always
+        sees the other. Extending needs this too: an expired lease can be
+        extended, and its machines may have been given away in between.
+        """
+
+        if not outcome.ok:
+            return outcome
+        conflict = self._machine_lease_conflict()
+        if conflict is None:
+            return outcome
+        self.release()
+        return LeaseOutcome(
+            False, self.read(), f"machines of this segment are in use by {conflict}"
+        )
+
     def acquire(
         self,
         *,
@@ -346,14 +402,27 @@ class FleetLockStore:
     ) -> LeaseOutcome:
         """Acquire the fleet, or refuse if another agent holds it unexpired."""
 
+        conflict = self._machine_lease_conflict()
+        if conflict is not None:
+            return LeaseOutcome(
+                False, self.read(), f"machines of this segment are in use by {conflict}"
+            )
         with self._local_cache_lock():
-            return self._acquire_locked(
+            outcome = self._acquire_locked(
                 branch=branch,
                 host=host,
                 battery=battery,
                 ttl_s=ttl_s,
                 note=note,
             )
+        try:
+            return self._withdraw_if_overlapping(outcome)
+        except CoordinationUnavailableError:
+            # The caller is told it failed, so it must not go on holding this.
+            # If the release fails as well, the lease runs out by itself.
+            with suppress(subprocess.SubprocessError, OSError):
+                self.release()
+            raise
 
     def _acquire_locked(
         self,
@@ -410,7 +479,8 @@ class FleetLockStore:
         """Push the TTL forward. Only the current holder may extend."""
 
         with self._local_cache_lock():
-            return self._extend_locked(ttl_s=ttl_s)
+            outcome = self._extend_locked(ttl_s=ttl_s)
+        return self._withdraw_if_overlapping(outcome)
 
     def _extend_locked(self, *, ttl_s: float | None) -> LeaseOutcome:
         """Extend while holding the controller-local cache lock."""

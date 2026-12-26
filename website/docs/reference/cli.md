@@ -48,6 +48,24 @@ ledger's ingest API).
 | --- | --- | --- |
 | `tests sets` | No | List named test sets |
 
+## Fleet Commands
+
+For operators who share machines; every command needs a
+[`fleet_lock` section](../guides/fleet-coordination.md). The first five also need
+`fleet_lock.machine_leases`, except `status`.
+
+| Command | Purpose |
+| --- | --- |
+| `fleet run --machines A,B --mode test --memory-gb N -- COMMAND` | Hold machines while one command runs. Also `--mode exclusive`, `--needs-commit`, `--wait [MINUTES]`, `--purpose`, `--detach` |
+| `fleet status` | Show machines, installed commits, jobs and the waiting line; `--json` for scripts, `--segment` for one segment lease |
+| `fleet stop JOB` | Ask a job to stop, or end a reservation; `--force` for someone else's |
+| `fleet installed MACHINE COMMIT --why TEXT` | Record what is installed, from inside an exclusive `fleet run` |
+| `fleet reserve --machines A --until TIME --owner` | Hold machines without a job; the human owner only |
+| `fleet acquire`, `fleet extend`, `fleet release` | The older lease on a whole fleet or segment, for a fixed time |
+
+`fleet run` exits with the command's own code, 75 if the command never started,
+or 76 if the lease ended while it ran.
+
 ## Stability Commands
 
 | Command | Needs live cluster | Destructive opt-in | Purpose |
