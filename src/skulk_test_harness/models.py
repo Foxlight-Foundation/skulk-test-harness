@@ -94,6 +94,84 @@ class ClusterNode(HarnessBaseModel):
     )
 
 
+class FleetMachine(HarnessBaseModel):
+    """One machine that ``fleet run`` can lease."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    memory_gb: float = Field(
+        gt=0,
+        description=(
+            "Memory that test jobs may share on this machine. Test leases are "
+            "admitted while the sum of what they declare stays within it."
+        ),
+    )
+    critical: bool = Field(
+        default=False,
+        description=(
+            "Whether the whole cluster depends on this machine, for example "
+            "because it holds the model store. An exclusive lease that includes "
+            "it must cover every machine."
+        ),
+    )
+
+
+class MachineLeases(HarnessBaseModel):
+    """Config for per-machine leases that last as long as one running job.
+
+    Every operator must use the same machines, memory sizes and segment map:
+    each harness decides from its own copy of this section.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    machines: dict[str, FleetMachine] = Field(
+        min_length=1,
+        description="Every machine that can be leased, by name.",
+    )
+    branch: str = Field(
+        default="fleet-leases",
+        min_length=1,
+        description=(
+            "Branch of the coordination repo that holds only the lease record. "
+            "Created on first use and rewritten by check-ins, so it must not be "
+            "a branch that carries anything else."
+        ),
+    )
+    legacy_segments: dict[str, tuple[str, ...]] = Field(
+        default_factory=dict,
+        description=(
+            "Which machines each `fleet acquire --segment` lease covers. A "
+            "segment not listed here counts as covering every machine."
+        ),
+    )
+    owner: bool = Field(
+        default=False,
+        description=(
+            "Set only in the human owner's own config: allows `fleet reserve`. "
+            "A convention between cooperating operators, not access control."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _names_are_usable(self) -> MachineLeases:
+        for name in self.machines:
+            if name == "all" or "," in name or name != name.strip() or not name:
+                raise ValueError(f"{name!r} cannot be used as a machine name")
+        for segment, names in self.legacy_segments.items():
+            unknown = sorted(set(names) - set(self.machines))
+            if unknown:
+                raise ValueError(
+                    f"legacy segment {segment!r} names unknown machines: {unknown}"
+                )
+        return self
+
+    def segment_machines(self, segment: str) -> frozenset[str]:
+        """Machines a legacy segment lease covers; all of them when unlisted."""
+
+        return frozenset(self.legacy_segments.get(segment, tuple(self.machines)))
+
+
 class FleetLock(HarnessBaseModel):
     """Config for the git-backed fleet lease (exclusive shared-fleet access).
 
@@ -147,6 +225,23 @@ class FleetLock(HarnessBaseModel):
             "~/.cache/skulk-test-harness/fleet-lock when unset."
         ),
     )
+    machine_leases: MachineLeases | None = Field(
+        default=None,
+        description=(
+            "Optional per-machine leases used by `fleet run`. Without this "
+            "section only the older whole-fleet and segment leases exist."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _lease_branch_is_separate(self) -> FleetLock:
+        leases = self.machine_leases
+        if leases is not None and leases.branch == self.branch:
+            raise ValueError(
+                "machine_leases.branch must differ from fleet_lock.branch: the "
+                "lease branch is rewritten and may hold nothing else"
+            )
+        return self
 
 
 class ServedEngineContract(HarnessBaseModel):

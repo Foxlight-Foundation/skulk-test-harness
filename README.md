@@ -425,6 +425,46 @@ holds the lease; pass `--force` to override. The
 [fleet coordination guide](https://foxlight-foundation.github.io/skulk-test-harness/guides/fleet-coordination)
 walks through the whole acquire/deploy/run/release bracket.
 
+### One job, only the machines it needs
+
+The lease above covers a whole fleet for a fixed time, whether or not anything
+is running. `fleet run` is the finer tool: it takes only the machines you name,
+runs one command, and frees them the moment that command ends, fails or is
+interrupted. If your computer dies, others can take the machines ten minutes
+later.
+
+List the machines once, in every operator's config:
+
+```yaml
+fleet_lock:
+  # ... remote and holder as above ...
+  machine_leases:
+    machines:
+      machine-a: { memory_gb: 128, critical: true }  # e.g. holds the model store
+      machine-b: { memory_gb: 64 }
+```
+
+Then put `fleet run` in front of the command you would have typed:
+
+```bash
+# Use 20 GB of machine-b. Other test jobs may share it while memory lasts.
+uv run skulk-harness fleet run --machines machine-b --mode test --memory-gb 20 \
+  -- ./my-test.sh
+
+# Have every machine to yourself, waiting in line for up to an hour.
+uv run skulk-harness fleet run --machines all --mode exclusive --wait 60 \
+  --purpose "deploy and check my branch" -- ./deploy-and-test.sh
+
+# See who has what, what is installed where, and who is waiting.
+uv run skulk-harness fleet status
+```
+
+Do everything that needs the machines inside that one command, and nothing else:
+write code and wait for CI before you start it. The
+[fleet coordination guide](https://foxlight-foundation.github.io/skulk-test-harness/guides/fleet-coordination#leases-that-last-as-long-as-one-job)
+covers background jobs, what happens when the network fails, and the limits of
+what a lease can promise.
+
 ## Learn more
 
 | | |

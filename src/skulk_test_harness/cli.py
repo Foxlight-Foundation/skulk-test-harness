@@ -6,17 +6,21 @@ import json
 import socket
 import subprocess
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
+from typer.core import TyperCommand
 
-from skulk_test_harness import __version__, stability
+from skulk_test_harness import __version__, fleet_run, stability
 from skulk_test_harness import submit as submit_module
 from skulk_test_harness.client import SkulkClient
 from skulk_test_harness.compare import compare, load_reports, select_run_dirs
@@ -24,8 +28,20 @@ from skulk_test_harness.dashboard_qualification import DashboardQualifier
 from skulk_test_harness.fleet_lock import MAIN_SEGMENT, FleetLockStore
 from skulk_test_harness.fresh_install import FreshInstallQualifier
 from skulk_test_harness.goal_parser import parse_goal
+from skulk_test_harness.machine_leases import (
+    JOB_ENVIRONMENT_VARIABLE,
+    CoordinationUnavailableError,
+    JobMode,
+    LeaseJob,
+    LeaseRefusedError,
+    MachineLeaseStore,
+    format_time,
+    new_job,
+    normalize_commit,
+)
 from skulk_test_harness.models import (
     ComparisonRecord,
+    FleetLock,
     FreshInstallProfile,
     HarnessConfig,
     PlacementPolicy,
@@ -595,20 +611,30 @@ def fresh_install_diagnose(
 def fleet_status(
     config: ConfigPath = Path("skulk-harness.yaml"),
     segment: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--segment",
             help=(
-                "Named fleet segment to operate on (independent lease per "
-                "segment); default is the shared main pool."
+                "Show only this named segment lease. By default every machine is "
+                "shown when machine leases are configured, else the main pool."
             ),
         ),
-    ] = MAIN_SEGMENT,
+    ] = None,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print machine-readable JSON.")
+    ] = False,
 ) -> None:
-    """Show the current fleet lease."""
+    """Show who holds the machines, what is installed, and who is waiting."""
 
     cfg = load_config(config)
-    store = _load_fleet_store(cfg, segment=segment)
+    if segment is None and cfg.fleet_lock and cfg.fleet_lock.machine_leases:
+        with _report_lease_problems():
+            _print_machine_leases(cfg.fleet_lock, as_json=as_json)
+        return
+    store = _load_fleet_store(cfg, segment=segment or MAIN_SEGMENT)
+    if as_json:
+        typer.echo("null" if store is None else store.read().to_json().strip())
+        return
     if store is None:
         console.print(
             "fleet lock is not configured (no `fleet_lock` in the harness "
@@ -654,13 +680,14 @@ def fleet_acquire(
     if store is None:
         console.print("fleet lock is not configured; nothing to acquire.")
         return
-    outcome = store.acquire(
-        branch=branch,
-        host=host or socket.gethostname(),
-        battery=battery,
-        ttl_s=None if ttl_minutes is None else ttl_minutes * 60.0,
-        note=note,
-    )
+    with _report_lease_problems():
+        outcome = store.acquire(
+            branch=branch,
+            host=host or socket.gethostname(),
+            battery=battery,
+            ttl_s=None if ttl_minutes is None else ttl_minutes * 60.0,
+            note=note,
+        )
     if outcome.ok:
         console.print(f"[bold green]OK[/]: {outcome.message}")
         _print_lease(store)
@@ -694,7 +721,10 @@ def fleet_extend(
     if store is None:
         console.print("fleet lock is not configured; nothing to extend.")
         return
-    outcome = store.extend(ttl_s=None if ttl_minutes is None else ttl_minutes * 60.0)
+    with _report_lease_problems():
+        outcome = store.extend(
+            ttl_s=None if ttl_minutes is None else ttl_minutes * 60.0
+        )
     if outcome.ok:
         console.print(f"[bold green]OK[/]: {outcome.message}")
         _print_lease(store)
@@ -737,6 +767,357 @@ def fleet_release(
         return
     console.print(f"[bold red]FAILED[/]: {outcome.message}")
     raise typer.Exit(code=1)
+
+
+def _say(message: str) -> None:
+    """Report to the person, leaving standard output to the supervised command."""
+
+    # Whoever started a job may be gone; that must not end the job.
+    with suppress(BrokenPipeError):
+        typer.echo(f"fleet: {message}", err=True)
+
+
+@contextmanager
+def _report_lease_problems() -> Iterator[None]:
+    """Turn a refusal or an unreachable lease record into a clear exit."""
+
+    try:
+        yield
+    except LeaseRefusedError as error:
+        _say(f"REFUSED: {error}")
+        raise typer.Exit(code=1) from error
+    except CoordinationUnavailableError as error:
+        _say(f"cannot reach the lease record: {error}")
+        raise typer.Exit(code=fleet_run.EXIT_NOT_STARTED) from error
+
+
+def _machine_lease_store(config: Path) -> tuple[FleetLock, MachineLeaseStore]:
+    """Load the per-machine lease store, or explain what is missing."""
+
+    lock = load_config(config).fleet_lock
+    if lock is None or lock.machine_leases is None:
+        _say("machine leases need a `fleet_lock.machine_leases` section in the config")
+        raise typer.Exit(code=2)
+    return lock, MachineLeaseStore(lock, fleet_run.TIMINGS)
+
+
+def _new_job(
+    lock: FleetLock,
+    *,
+    machines: str,
+    mode: JobMode,
+    purpose: str,
+    memory_gb: float | None = None,
+    reserved_until: datetime | None = None,
+) -> LeaseJob:
+    """Validate a request, exiting with code 2 when it could never be granted."""
+
+    assert lock.machine_leases is not None
+    try:
+        return new_job(
+            lock.machine_leases,
+            holder=lock.holder,
+            host=socket.gethostname(),
+            purpose=purpose,
+            mode=mode,
+            machines=machines,
+            memory_gb=memory_gb,
+            reserved_until=reserved_until,
+        )
+    except LeaseRefusedError as error:
+        _say(f"REFUSED: {error}")
+        raise typer.Exit(code=2) from error
+
+
+def _ago(moment: datetime) -> str:
+    """How long ago something happened, by this machine's clock."""
+
+    seconds = (datetime.now(UTC) - moment).total_seconds()
+    return f"{seconds:.0f} s ago" if seconds < 120 else f"{seconds / 60:.0f} min ago"
+
+
+def _print_machine_leases(lock: FleetLock, *, as_json: bool) -> None:
+    """Print machines, their jobs and notes, segment leases, and the line."""
+
+    leases = lock.machine_leases
+    assert leases is not None
+    record = MachineLeaseStore(lock, fleet_run.TIMINGS).read()
+    now = datetime.now(UTC)
+    segments = {
+        name: lease
+        for name, lease in fleet_run.read_segments(lock).items()
+        if lease.is_held(now)
+    }
+    if as_json:
+        report = record.model_dump(mode="json", by_alias=True)
+        for entry, job in (
+            *zip(report["running"], record.running, strict=True),
+            *zip(report["waiting"], record.waiting, strict=True),
+        ):
+            entry["looks_dead"] = job.looks_dead(now, fleet_run.TIMINGS)
+        report["machines"] = {
+            name: machine.model_dump() for name, machine in leases.machines.items()
+        }
+        report["segment_leases"] = {
+            name: lease.model_dump(by_alias=True) for name, lease in segments.items()
+        }
+        typer.echo(json.dumps(report, indent=2))
+        return
+
+    table = Table(title="Fleet machines", show_lines=True)
+    for column in ("Machine", "Installed", "Jobs"):
+        table.add_column(column)
+    names = dict.fromkeys(leases.machines)
+    names |= dict.fromkeys(name for job in record.running for name in job.machines)
+    for name in names:
+        note = record.installed.get(name)
+        jobs = [
+            _describe_job(job, now) for job in record.running if name in job.machines
+        ]
+        jobs += [
+            f"segment lease {segment}: {lease.holder}, branch {lease.branch}, "
+            f"until {lease.expires_at}"
+            for segment, lease in segments.items()
+            if name in leases.segment_machines(segment)
+        ]
+        machine = leases.machines.get(name)
+        size = f"{machine.memory_gb:g} GB" if machine else "not in this config"
+        installed = (
+            f"{note.commit[:12]}\n{note.holder}, {format_time(note.at)}\n{note.why}"
+            if note
+            else "unknown"
+        )
+        table.add_row(
+            escape(f"{name}\n{size}"),
+            escape(installed),
+            escape("\n\n".join(jobs) or "free"),
+        )
+    console.print(table)
+    if record.waiting:
+        console.print("Waiting, first in line first:")
+        for position, job in enumerate(record.waiting, start=1):
+            console.print(
+                escape(
+                    f"{position}. {', '.join(job.machines)}: {_describe_job(job, now)}"
+                )
+            )
+
+
+def _describe_job(job: LeaseJob, now: datetime) -> str:
+    """One job for the status table."""
+
+    memory = f", {job.memory_gb:g} GB" if job.memory_gb is not None else ""
+    since = (
+        f"started {format_time(job.started_at)}"
+        if job.started_at
+        else f"waiting since {format_time(job.requested_at)}"
+    )
+    if job.reserved_until is not None:
+        life = f"reserved until {format_time(job.reserved_until)}"
+    else:
+        life = f"checked in {_ago(job.checked_in_at)}"
+        if job.stop_requested:
+            life += ", asked to stop"
+    if job.looks_dead(now, fleet_run.TIMINGS):
+        life += ", LOOKS DEAD"
+    return (
+        f"{job.holder}: {job.purpose} ({job.mode}{memory})\n"
+        f"job {job.job_id} on {job.host}\n{since}, {life}"
+    )
+
+
+class _RunCommand(TyperCommand):
+    """Lets ``--wait`` stand without a number, meaning no time limit."""
+
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        """Give a bare ``--wait`` an infinite value before normal parsing."""
+
+        end = args.index("--") if "--" in args else len(args)
+        if "--wait" in args[:end]:
+            following = args.index("--wait") + 1
+            if following >= end or args[following].startswith("-"):
+                args = [*args[:following], "inf", *args[following:]]
+        return super().parse_args(ctx, args)
+
+
+@fleet_app.command("run", cls=_RunCommand)
+def fleet_run_command(
+    command: Annotated[
+        list[str], typer.Argument(help="Command to run, after `--`.", metavar="COMMAND")
+    ],
+    machines: Annotated[
+        str, typer.Option("--machines", help="Comma-separated machine names, or all.")
+    ],
+    mode: Annotated[
+        JobMode,
+        typer.Option(
+            "--mode",
+            help="test shares a machine while memory fits; exclusive shares nothing.",
+        ),
+    ],
+    memory_gb: Annotated[
+        float | None,
+        typer.Option(
+            "--memory-gb", help="Memory used on each machine; required for test."
+        ),
+    ] = None,
+    needs_commit: Annotated[
+        str | None,
+        typer.Option(
+            "--needs-commit",
+            help="Refuse unless every machine is recorded as having this commit.",
+        ),
+    ] = None,
+    wait: Annotated[
+        float | None,
+        typer.Option(
+            "--wait",
+            metavar="[MINUTES]",
+            help="Wait in line, for this long or without limit, instead of refusing.",
+        ),
+    ] = None,
+    purpose: Annotated[
+        str | None,
+        typer.Option("--purpose", help="Shown to others; default: the program name."),
+    ] = None,
+    detach: Annotated[
+        bool,
+        typer.Option(
+            "--detach",
+            help="Run in the background, survive this terminal, and write a log.",
+        ),
+    ] = False,
+    config: ConfigPath = Path("skulk-harness.yaml"),
+) -> None:
+    """Run one command while holding machines, and free them when it ends."""
+
+    lock, _ = _machine_lease_store(config)
+    job = _new_job(
+        lock,
+        machines=machines,
+        mode=mode,
+        # Not the arguments: they may hold secrets, and everyone reads this.
+        purpose=purpose or Path(command[0]).name,
+        memory_gb=memory_gb,
+    )
+    try:
+        commit = normalize_commit(needs_commit) if needs_commit else None
+    except LeaseRefusedError as error:
+        _say(f"REFUSED: {error}")
+        raise typer.Exit(code=2) from error
+
+    def supervise(on_settled: Callable[[], None] = lambda: None) -> int:
+        return fleet_run.JobSupervisor(
+            lock,
+            job,
+            timings=fleet_run.TIMINGS,
+            say=_say,
+            needs_commit=commit,
+            wait_s=None if wait is None else wait * 60.0,
+            on_settled=on_settled,
+        ).run(command)
+
+    if not detach:
+        raise typer.Exit(code=supervise())
+    log_path = fleet_run.job_log_path(lock, job.job_id)
+    code = fleet_run.detach(log_path, supervise)
+    if code is not None:
+        typer.echo(log_path.read_text(errors="replace"), err=True, nl=False)
+        raise typer.Exit(code=code)
+    typer.echo(job.job_id)
+    _say(f"job {job.job_id} continues in the background; log: {log_path}")
+
+
+@fleet_app.command("stop")
+def fleet_stop(
+    job: Annotated[str, typer.Argument(help="Job id, from `fleet status`.")],
+    force: Annotated[
+        bool, typer.Option("--force", help="Stop a job that belongs to someone else.")
+    ] = False,
+    config: ConfigPath = Path("skulk-harness.yaml"),
+) -> None:
+    """Ask a running or waiting job to stop, or end a reservation."""
+
+    _, store = _machine_lease_store(config)
+    with _report_lease_problems():
+        _say(store.request_stop(job, force=force))
+
+
+@fleet_app.command("installed")
+def fleet_installed(
+    machine: Annotated[str, typer.Argument(help="Machine that was installed.")],
+    commit: Annotated[str, typer.Argument(help="Commit that is now on it.")],
+    why: Annotated[str, typer.Option("--why", help="Why it was installed.")],
+    job: Annotated[
+        str | None,
+        typer.Option(
+            "--job",
+            envvar=JOB_ENVIRONMENT_VARIABLE,
+            help="Job holding the machine; known already inside `fleet run`.",
+        ),
+    ] = None,
+    config: ConfigPath = Path("skulk-harness.yaml"),
+) -> None:
+    """Record what is installed on a machine you hold exclusively."""
+
+    _, store = _machine_lease_store(config)
+    if job is None:
+        _say("REFUSED: run this inside `fleet run --mode exclusive`, or pass --job")
+        raise typer.Exit(code=2)
+    with _report_lease_problems():
+        store.record_installed(machine, commit, why=why, job_id=job)
+    _say(f"recorded {commit[:12]} on {machine}")
+
+
+@fleet_app.command("reserve")
+def fleet_reserve(
+    machines: Annotated[
+        str, typer.Option("--machines", help="Comma-separated machine names, or all.")
+    ],
+    until: Annotated[
+        str,
+        typer.Option(
+            "--until",
+            help="ISO 8601 end, e.g. 2030-01-31T18:00; local time without an offset.",
+        ),
+    ],
+    owner: Annotated[
+        bool, typer.Option("--owner", help="Confirm that you are the human owner.")
+    ] = False,
+    purpose: Annotated[
+        str, typer.Option("--purpose", help="Shown to others.")
+    ] = "reserved by the owner",
+    config: ConfigPath = Path("skulk-harness.yaml"),
+) -> None:
+    """Hold machines without a running job. For the human owner only."""
+
+    lock, _ = _machine_lease_store(config)
+    assert lock.machine_leases is not None
+    if not (owner and lock.machine_leases.owner):
+        _say(
+            "REFUSED: reservations are for the human owner, whose config sets "
+            "fleet_lock.machine_leases.owner: true, and need --owner. Everyone "
+            "else uses `fleet run`."
+        )
+        raise typer.Exit(code=2)
+    try:
+        end = datetime.fromisoformat(until).astimezone(UTC)
+    except ValueError as error:
+        _say(f"REFUSED: {until!r} is not an ISO 8601 time")
+        raise typer.Exit(code=2) from error
+    job = _new_job(
+        lock, machines=machines, mode="exclusive", purpose=purpose, reserved_until=end
+    )
+    code = fleet_run.JobSupervisor(
+        lock, job, timings=fleet_run.TIMINGS, say=_say
+    ).acquire()
+    if code is not None:
+        raise typer.Exit(code=code)
+    typer.echo(job.job_id)
+    _say(
+        f"reserved {', '.join(job.machines)} until {format_time(end)}; "
+        f"end it early with `fleet stop {job.job_id}`"
+    )
 
 
 @app.command()
