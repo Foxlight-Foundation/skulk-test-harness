@@ -191,6 +191,10 @@ class FleetLockStore:
         self._lock_path = segment_lock_path(config.path, segment)
         self._dir = (config.cache_dir or default_cache_dir()).expanduser()
         self._local_lock_path = self._dir.parent / f".{self._dir.name}.lock"
+        # Kept, because it remembers which jobs it has already seen standing still.
+        self._machine_store = (
+            MachineLeaseStore(config, LeaseTimings()) if config.machine_leases else None
+        )
 
     @contextmanager
     def _local_cache_lock(self) -> Iterator[None]:
@@ -361,9 +365,9 @@ class FleetLockStore:
         """
 
         leases = self._config.machine_leases
-        if leases is None:
+        if leases is None or self._machine_store is None:
             return None
-        return MachineLeaseStore(self._config, LeaseTimings()).overlapping(
+        return self._machine_store.overlapping(
             leases.segment_machines(self._segment),
             ignore_job=os.environ.get(JOB_ENVIRONMENT_VARIABLE),
         )

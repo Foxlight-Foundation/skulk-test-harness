@@ -753,6 +753,22 @@ def test_machine_lease_blocks_overlapping_segments(
     assert overlapping.acquire(branch="feature", host="h").ok
 
 
+def segment_command_watches_a_job_that_only_looks_dead(fleet: Fleet) -> None:
+    owner, job = fleet.store("a"), _job("a")
+    segment = FleetLockStore(fleet.lock("b"), segment="right")
+    segment._machine_store = fleet.store("b")  # pyright: ignore[reportPrivateUsage]
+    slow = timedelta(hours=-3)
+    _pretend_clock(owner, job, offset=slow, check_ins=1)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        claim = pool.submit(segment.acquire, branch="feature", host="h")
+        time.sleep(FAST.check_in_s)
+        _pretend_clock(owner, job, offset=slow, check_ins=2)
+        assert not claim.result().ok
+    # Nothing moves any more, so a new look finds the job dead and takes over.
+    segment._machine_store = fleet.store("b")  # pyright: ignore[reportPrivateUsage]
+    assert segment.acquire(branch="feature", host="h").ok
+
+
 def expired_segment_lease_cannot_be_revived_over_a_job(fleet: Fleet) -> None:
     segment = FleetLockStore(fleet.lock("a"), segment="right")
     assert segment.acquire(branch="feature", host="h", ttl_s=-1).ok
@@ -862,6 +878,7 @@ SCENARIOS: tuple[Callable[[Fleet], None], ...] = (
     installing_from_inside_a_job,
     waiting_gives_up_and_can_be_stopped,
     expired_segment_lease_cannot_be_revived_over_a_job,
+    segment_command_watches_a_job_that_only_looks_dead,
     refused_push_is_reported_not_retried_as_a_race,
     foreign_or_unreadable_branch_is_left_alone,
     several_machines_are_taken_together_or_not_at_all,

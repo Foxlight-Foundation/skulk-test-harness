@@ -779,18 +779,25 @@ class MachineLeaseStore:
     ) -> str | None:
         """Describe live leases on any of ``machines``, for the segment commands.
 
-        Judges by timestamps alone, exactly as those commands judge each other.
+        Blocks for up to ``takeover_watch_s`` while every lease in the way only
+        looks dead, because its timestamp alone does not prove that it is.
         """
 
-        now = datetime.now(UTC)
-        found = [
-            job.describe(now)
-            for job in self.read().running
-            if machines.intersection(job.machines)
-            and job.job_id != ignore_job
-            and not job.looks_dead(now, self._timings)
-        ]
-        return "; ".join(found) or None
+        while True:
+            record = self.read()
+            now = datetime.now(UTC)
+            found = [
+                job
+                for job in record.running
+                if machines.intersection(job.machines)
+                and job.job_id != ignore_job
+                and not self._is_dead(job, now)
+            ]
+            if not all(self._suspected_dead(job, now) for job in found):
+                return "; ".join(job.describe(now) for job in found)
+            if not found:
+                return None
+            time.sleep(self._timings.poll_s)
 
 
 def _checked_in(job: LeaseJob, now: datetime) -> LeaseJob:
